@@ -11,24 +11,126 @@
 //! pre-share secret guard. Both gates fail *safe* — a refusal returns an
 //! explanatory message, never a silent push.
 
-use kaeru_core::{CloudEdge, EdgeImportResult, restore_cloud_edges_cancellable};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
+use std::time::{Duration, Instant};
 
 use kaeru_core::api::{EdgeChange, EdgeMirror};
 use kaeru_core::guard::scan_public;
 use kaeru_core::{
-    EdgeType, Error, GuardHit, Layer, NodeFull, NodeType, Store, Tier, Visibility,
-    cloud_links as core_cloud_links, edges_of, get_share_policy, get_visibility, initiative_clouds,
-    link_remote_to, local_nodes_for_review, permits_cloud, read_node_full, set_visibility,
+    CloudEdge, EdgeImportResult, EdgeType, Error, GuardHit, Layer, NodeFull, NodeType, Store, Tier,
+    Visibility, cloud_links as core_cloud_links, edges_of, get_share_policy, initiative_clouds,
+    link_remote_to, local_nodes_for_review, permits_cloud, read_node_full,
+    restore_cloud_edges_cancellable, set_visibility, visibilities_of, visibilities_of_cancellable,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 use serde_json::{Value, from_str, json};
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant as TokioInstant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use crate::cloud_client::{CloudClient, CloudRegistry};
 use crate::utils::{resolve_name_or_id, text, to_mcp, with_initiative};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Clone)]
+struct ShareBudget {
+    cancel: CancellationToken,
+    deadline: Option<Instant>,
+}
+
+impl ShareBudget {
+    fn new(cancel: CancellationToken, timeout: Option<Duration>) -> Self {
+        let deadline = timeout
+            .filter(|d| !d.is_zero())
+            .and_then(|d| Instant::now().checked_add(d));
+        Self { cancel, deadline }
+    }
+
+    fn stop_reason(&self) -> Option<StopReason> {
+        if self.cancel.is_cancelled() {
+            Some(StopReason::Cancelled)
+        } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            Some(StopReason::TimedOut)
+        } else {
+            None
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_reason().is_some()
+    }
+
+    async fn wait_stop(&self) -> StopReason {
+        if let Some(reason) = self.stop_reason() {
+            return reason;
+        }
+        match self.deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => StopReason::Cancelled,
+                    () = sleep_until(TokioInstant::from_std(deadline)) => StopReason::TimedOut,
+                }
+            }
+            None => {
+                self.cancel.cancelled().await;
+                StopReason::Cancelled
+            }
+        }
+    }
+}
+
+fn stop_error(
+    reason: StopReason,
+    node_shared: bool,
+    edges_pushed: usize,
+    edges_remaining: usize,
+) -> McpError {
+    let why = match reason {
+        StopReason::Cancelled => "share cancelled",
+        StopReason::TimedOut => "share timed out",
+    };
+    let msg = if node_shared {
+        format!(
+            "{why} after sharing node ({edges_pushed} edge(s) pushed, \
+             {edges_remaining} remaining — re-run `share` to finish remaining edges)"
+        )
+    } else {
+        format!("{why} before cloud upload completed")
+    };
+    McpError::internal_error(
+        msg,
+        Some(json!({
+            "reason": match reason {
+                StopReason::Cancelled => "cancelled",
+                StopReason::TimedOut => "timeout",
+            },
+            "node_shared": node_shared,
+            "edges_pushed": edges_pushed,
+            "edges_remaining": edges_remaining,
+        })),
+    )
+}
+
+enum PrepareShare {
+    Refused(String),
+    Ready { full: NodeFull, body: Value },
+}
+
+enum PostNodeEdges {
+    Stopped(StopReason),
+    Ready {
+        eligible: Vec<(String, String, String, f64)>,
+        held_back: usize,
+    },
+}
 
 fn not_configured() -> McpError {
     McpError::internal_error(
@@ -51,113 +153,236 @@ fn format_hit(h: &GuardHit) -> String {
 /// outcome. Shared by the `share` tool and the capture verbs that take
 /// `visibility: shared`, so a capture-and-share is a single call.
 pub async fn push_to_cloud(
-    store: &Store,
+    store: Arc<Store>,
     cloud: &CloudClient,
     id: &str,
     initiative: &str,
     force: bool,
+    cancel: CancellationToken,
+    timeout: Option<Duration>,
 ) -> Result<String, McpError> {
-    // Gate 1a — may this initiative leave at all?
-    let pol = get_share_policy(store, initiative).map_err(to_mcp)?;
-    if !pol.permits_share() {
-        return Ok(format!(
-            "not shared: initiative `{initiative}` is `{}` — run `policy {initiative} team` to allow.",
-            pol.as_str()
-        ));
+    let budget = ShareBudget::new(cancel, timeout);
+    push_to_cloud_with_budget(store, cloud, id, initiative, force, budget).await
+}
+
+async fn push_to_cloud_with_budget(
+    store: Arc<Store>,
+    cloud: &CloudClient,
+    id: &str,
+    initiative: &str,
+    force: bool,
+    budget: ShareBudget,
+) -> Result<String, McpError> {
+    if let Some(reason) = budget.stop_reason() {
+        return Err(stop_error(reason, false, 0, 0));
     }
 
-    // Gate 1b — and may it leave to THIS cloud? `team` used to open an
-    // initiative to every configured cloud at once, leaving the destination
-    // entirely to the caller's argument. That is fine with one cloud and is
-    // not a permission model with several of differing trust: a valid cloud
-    // name is accepted whatever the initiative, so naming the wrong one is
-    // still a way out. An initiative with no list is unrestricted, so this
-    // changes nothing until someone asks for it.
-    if !permits_cloud(store, initiative, cloud.name()).map_err(to_mcp)? {
-        let allowed = initiative_clouds(store, initiative).map_err(to_mcp)?;
-        return Ok(format!(
-            "not shared: initiative `{initiative}` may only be shared into {} — not `{}`. \
-             Change it with `policy {initiative} team --clouds <names>`.",
-            allowed
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            cloud.name()
-        ));
-    }
+    let prep_store = store.clone();
+    let prep_id = id.to_string();
+    let prep_init = initiative.to_string();
+    let prep_cloud = cloud.name().to_string();
+    let prep_budget = budget.clone();
+    let prepared = spawn_blocking(move || -> Result<PrepareShare, McpError> {
+        if let Some(reason) = prep_budget.stop_reason() {
+            return Err(stop_error(reason, false, 0, 0));
+        }
+        // Gate 1a — may this initiative leave at all?
+        let pol = get_share_policy(&prep_store, &prep_init).map_err(to_mcp)?;
+        if !pol.permits_share() {
+            return Ok(PrepareShare::Refused(format!(
+                "not shared: initiative `{prep_init}` is `{}` — run `policy {prep_init} team` to allow.",
+                pol.as_str()
+            )));
+        }
 
-    let full = read_node_full(store, &id.to_string())
-        .map_err(to_mcp)?
-        .ok_or_else(|| to_mcp(Error::NotFound(format!("node {id} not found at NOW"))))?;
+        // Gate 1b — and may it leave to THIS cloud? `team` used to open an
+        // initiative to every configured cloud at once, leaving the destination
+        // entirely to the caller's argument. That is fine with one cloud and is
+        // not a permission model with several of differing trust: a valid cloud
+        // name is accepted whatever the initiative, so naming the wrong one is
+        // still a way out. An initiative with no list is unrestricted, so this
+        // changes nothing until someone asks for it.
+        if !permits_cloud(&prep_store, &prep_init, &prep_cloud).map_err(to_mcp)? {
+            let allowed = initiative_clouds(&prep_store, &prep_init).map_err(to_mcp)?;
+            return Ok(PrepareShare::Refused(format!(
+                "not shared: initiative `{prep_init}` may only be shared into {} — not `{prep_cloud}`. \
+                 Change it with `policy {prep_init} team --clouds <names>`.",
+                allowed
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )));
+        }
 
-    // Gate 2 — pre-share secret guard over name + body. Use the strict
-    // scanner: sharing leaves the machine, so the gate must be at least as
-    // strict as the local markdown export (which uses `scan_public`).
-    // `properties` joined the payload in #85, so it joins the guard's remit in
-    // the same change — a URL or a status registry is content leaving the
-    // machine like any other. `tags` are still unscanned; see AGENTS.md.
-    let scan_target = format!(
-        "{}\n{}\n{}",
-        full.name,
-        full.body.clone().unwrap_or_default(),
-        full.properties
-            .as_ref()
-            .map(|p| p.to_string())
-            .unwrap_or_default()
-    );
-    let hits = scan_public(&scan_target);
-    if !hits.is_empty() && !force {
-        let shown: Vec<String> = hits.iter().map(format_hit).collect();
-        return Ok(format!(
-            "not shared: pre-share guard flagged {} secret(s) [{}]. Remove them, or force=true to override.",
-            hits.len(),
-            shown.join("; ")
-        ));
-    }
+        if let Some(reason) = prep_budget.stop_reason() {
+            return Err(stop_error(reason, false, 0, 0));
+        }
 
-    let body = json!({
-        "id": full.id,
-        "node_type": full.node_type,
-        "tier": full.tier,
-        "name": full.name,
-        "body": full.body,
-        "tags": full.tags,
-        "initiative": initiative,
-        "layer": full.layer,
-        // A `reference`'s URL and a `board`'s status registry live here. The
-        // payload omitted the field entirely, so of 78 references in a live
-        // cloud not one carried the link it was cited for (#85).
-        "properties": full.properties,
-    });
-    let (code, resp) = cloud
-        .post_node(&body)
-        .await
-        .map_err(|e| McpError::internal_error(format!("cloud POST failed: {e}"), None))?;
+        let full = read_node_full(&prep_store, &prep_id)
+            .map_err(to_mcp)?
+            .ok_or_else(|| to_mcp(Error::NotFound(format!("node {prep_id} not found at NOW"))))?;
+
+        // Gate 2 — pre-share secret guard over name + body. Use the strict
+        // scanner: sharing leaves the machine, so the gate must be at least as
+        // strict as the local markdown export (which uses `scan_public`).
+        // `properties` joined the payload in #85, so it joins the guard's remit in
+        // the same change — a URL or a status registry is content leaving the
+        // machine like any other. `tags` are still unscanned; see AGENTS.md.
+        let scan_target = format!(
+            "{}\n{}\n{}",
+            full.name,
+            full.body.clone().unwrap_or_default(),
+            full.properties
+                .as_ref()
+                .map(|p| p.to_string())
+                .unwrap_or_default()
+        );
+        let hits = scan_public(&scan_target);
+        if !hits.is_empty() && !force {
+            let shown: Vec<String> = hits.iter().map(format_hit).collect();
+            return Ok(PrepareShare::Refused(format!(
+                "not shared: pre-share guard flagged {} secret(s) [{}]. Remove them, or force=true to override.",
+                hits.len(),
+                shown.join("; ")
+            )));
+        }
+
+        let body = json!({
+            "id": full.id,
+            "node_type": full.node_type,
+            "tier": full.tier,
+            "name": full.name,
+            "body": full.body,
+            "tags": full.tags,
+            "initiative": prep_init,
+            "layer": full.layer,
+            // A `reference`'s URL and a `board`'s status registry live here. The
+            // payload omitted the field entirely, so of 78 references in a live
+            // cloud not one carried the link it was cited for (#85).
+            "properties": full.properties,
+        });
+        Ok(PrepareShare::Ready { full, body })
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("share prepare task failed: {e}"), None))??;
+
+    let (full, body) = match prepared {
+        PrepareShare::Refused(msg) => return Ok(msg),
+        PrepareShare::Ready { full, body } => (full, body),
+    };
+
+    let (code, resp) = tokio::select! {
+        biased;
+        reason = budget.wait_stop() => return Err(stop_error(reason, false, 0, 0)),
+        outcome = cloud.post_node(&body) => {
+            outcome.map_err(|e| McpError::internal_error(format!("cloud POST failed: {e}"), None))?
+        }
+    };
 
     if !(200..300).contains(&code) {
         return Ok(format!("not shared: cloud rejected ({code}): {resp}"));
     }
-    set_visibility(store, &full.id, Visibility::Shared).map_err(to_mcp)?;
+
+    // The cloud accepted the node; always reflect `Visibility::Shared` locally
+    // before checking cancellation so local state stays truthful, then resolve
+    // eligible neighbour edges in one batched keyed lookup.
+    let edge_store = store.clone();
+    let node_id = full.id.clone();
+    let edge_budget = budget.clone();
+    let post_node = spawn_blocking(move || -> Result<PostNodeEdges, McpError> {
+        set_visibility(&edge_store, &node_id, Visibility::Shared).map_err(to_mcp)?;
+        if let Some(reason) = edge_budget.stop_reason() {
+            return Ok(PostNodeEdges::Stopped(reason));
+        }
+
+        let edges = edges_of(&edge_store, &node_id).map_err(to_mcp)?;
+        if let Some(reason) = edge_budget.stop_reason() {
+            return Ok(PostNodeEdges::Stopped(reason));
+        }
+        let others: Vec<String> = edges
+            .iter()
+            .map(|(src, dst, _, _)| {
+                if *src == node_id {
+                    dst.clone()
+                } else {
+                    src.clone()
+                }
+            })
+            .filter(|other| other != &node_id)
+            .collect();
+        let visibilities =
+            match visibilities_of_cancellable(&edge_store, &others, || edge_budget.is_stopped()) {
+                Ok(vis) => vis,
+                Err(_) if edge_budget.is_stopped() => {
+                    return Ok(PostNodeEdges::Stopped(
+                        edge_budget.stop_reason().unwrap_or(StopReason::Cancelled),
+                    ));
+                }
+                Err(err) => return Err(to_mcp(err)),
+            };
+
+        let mut eligible = Vec::new();
+        let mut held_back = 0;
+        for edge in edges {
+            let other = if edge.0 == node_id { &edge.1 } else { &edge.0 };
+            let shared =
+                other == &node_id || visibilities.get(other).copied() == Some(Visibility::Shared);
+            if shared {
+                eligible.push(edge);
+            } else {
+                held_back += 1;
+            }
+        }
+        Ok(PostNodeEdges::Ready {
+            eligible,
+            held_back,
+        })
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("share edge lookup task failed: {e}"), None))??;
+
+    let (eligible, held_back) = match post_node {
+        PostNodeEdges::Stopped(reason) => return Err(stop_error(reason, true, 0, 0)),
+        PostNodeEdges::Ready {
+            eligible,
+            held_back,
+        } => (eligible, held_back),
+    };
 
     // Push edges to/from already-shared neighbours so the cloud keeps the
     // graph structure, not just the nodes. An edge whose other endpoint is
     // still local is skipped — it gets pushed when that endpoint is shared.
-    let edges = edges_of(store, &full.id).map_err(to_mcp)?;
     let mut edges_pushed = 0;
-    let mut held_back = 0;
     let mut rejected: Vec<String> = Vec::new();
-    for (src, dst, edge_type, weight) in &edges {
-        let other = if *src == full.id { dst } else { src };
-        if get_visibility(store, other).map_err(to_mcp)? != Visibility::Shared {
-            held_back += 1;
-            continue;
+    for (idx, (src, dst, edge_type, weight)) in eligible.iter().enumerate() {
+        if let Some(reason) = budget.stop_reason() {
+            return Err(stop_error(reason, true, edges_pushed, eligible.len() - idx));
         }
         let ebody = json!({ "src": src, "dst": dst, "edge_type": edge_type, "weight": weight });
-        let (ecode, eresp) = cloud
-            .post_edge(&ebody)
-            .await
-            .map_err(|e| McpError::internal_error(format!("cloud POST edge failed: {e}"), None))?;
+        let (ecode, eresp) = tokio::select! {
+            biased;
+            reason = budget.wait_stop() => {
+                return Err(stop_error(
+                    reason,
+                    true,
+                    edges_pushed,
+                    eligible.len() - idx,
+                ));
+            }
+            outcome = cloud.post_edge(&ebody) => {
+                outcome.map_err(|e| {
+                    McpError::internal_error(
+                        format!("cloud POST edge failed: {e}"),
+                        Some(json!({
+                            "node_shared": true,
+                            "edges_pushed": edges_pushed,
+                            "edges_remaining": eligible.len() - idx,
+                        })),
+                    )
+                })?
+            }
+        };
         if (200..300).contains(&ecode) {
             edges_pushed += 1;
         } else {
@@ -214,41 +439,75 @@ fn first_line(body: &str) -> String {
 /// Mirrors a committed edit only when both endpoints are already shared.
 /// A failure is supplementary: the local mutation remains committed.
 pub async fn propagate_edge(
-    store: &Store,
+    store: Arc<Store>,
     clouds: &CloudRegistry,
     cloud_name: Option<&str>,
     edge: &EdgeMirror,
     initiative: &str,
+    cancel: CancellationToken,
 ) -> Result<(), String> {
     if clouds.is_empty() {
         return Ok(());
     }
-    let shared = get_visibility(store, &edge.from).map_err(|e| e.to_string())?
-        == Visibility::Shared
-        && get_visibility(store, &edge.to).map_err(|e| e.to_string())? == Visibility::Shared;
+    if cancel.is_cancelled() {
+        return Err("edge mirror cancelled".into());
+    }
+    let check_store = store.clone();
+    let check_from = edge.from.clone();
+    let check_to = edge.to.clone();
+    let check_cancel = cancel.clone();
+    let shared = spawn_blocking(move || -> Result<bool, String> {
+        if check_cancel.is_cancelled() {
+            return Err("edge mirror cancelled".into());
+        }
+        let vis = visibilities_of(&check_store, &[check_from.clone(), check_to.clone()])
+            .map_err(|e| e.to_string())?;
+        Ok(vis.get(&check_from).copied() == Some(Visibility::Shared)
+            && vis.get(&check_to).copied() == Some(Visibility::Shared))
+    })
+    .await
+    .map_err(|e| format!("edge mirror task failed: {e}"))??;
     if !shared {
         return Ok(());
     }
     let cloud = clouds.resolve(cloud_name)?;
-    if !get_share_policy(store, initiative)
-        .map_err(|e| e.to_string())?
-        .permits_share()
-        || !permits_cloud(store, initiative, cloud.name()).map_err(|e| e.to_string())?
-    {
+    let policy_store = store;
+    let policy_init = initiative.to_string();
+    let policy_cloud = cloud.name().to_string();
+    let policy_cancel = cancel.clone();
+    let permitted = spawn_blocking(move || -> Result<bool, String> {
+        if policy_cancel.is_cancelled() {
+            return Err("edge mirror cancelled".into());
+        }
+        let allows = get_share_policy(&policy_store, &policy_init)
+            .map_err(|e| e.to_string())?
+            .permits_share()
+            && permits_cloud(&policy_store, &policy_init, &policy_cloud)
+                .map_err(|e| e.to_string())?;
+        Ok(allows)
+    })
+    .await
+    .map_err(|e| format!("edge mirror task failed: {e}"))??;
+    if !permitted {
         return Err(format!(
             "{initiative} no longer permits sharing to cloud `{}`",
             cloud.name()
         ));
     }
     let mut body = json!({"src":edge.from,"dst":edge.to,"edge_type":edge.edge_type.as_str()});
-    let outcome = match edge.change {
-        EdgeChange::Upsert(weight) => {
-            body["weight"] = json!(weight);
-            cloud.post_edge(&body).await
-        }
-        EdgeChange::Retract => cloud.delete_edge(&body).await,
-    }
-    .map_err(|e| format!("cloud `{}`: {e}", cloud.name()))?;
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err("edge mirror cancelled".into()),
+        res = async {
+            match edge.change {
+                EdgeChange::Upsert(weight) => {
+                    body["weight"] = json!(weight);
+                    cloud.post_edge(&body).await
+                }
+                EdgeChange::Retract => cloud.delete_edge(&body).await,
+            }
+        } => res.map_err(|e| format!("cloud `{}`: {e}", cloud.name()))?,
+    };
     if (200..300).contains(&outcome.0) {
         Ok(())
     } else {
@@ -281,15 +540,37 @@ fn initiative_names(body: &str) -> Vec<String> {
 
 /// Shares an existing node by name/id to the team cloud (both gates → push).
 pub async fn share(
-    store: &Store,
+    store: Arc<Store>,
     cloud: Option<&CloudClient>,
     name: &str,
     initiative: &str,
     force: bool,
+    cancel: CancellationToken,
+    timeout: Option<Duration>,
 ) -> Result<CallToolResult, McpError> {
     let cloud = cloud.ok_or_else(not_configured)?;
-    let id = with_initiative(store, Some(initiative), || resolve_name_or_id(store, name))?;
-    let msg = push_to_cloud(store, cloud, &id, initiative, force).await?;
+    let budget = ShareBudget::new(cancel, timeout);
+    if let Some(reason) = budget.stop_reason() {
+        return Err(stop_error(reason, false, 0, 0));
+    }
+    let resolve_store = store.clone();
+    let resolve_init = initiative.to_string();
+    let resolve_name = name.to_string();
+    let resolve_budget = budget.clone();
+    let id = spawn_blocking(move || -> Result<String, McpError> {
+        if let Some(reason) = resolve_budget.stop_reason() {
+            return Err(stop_error(reason, false, 0, 0));
+        }
+        with_initiative(&resolve_store, Some(&resolve_init), || {
+            if let Some(reason) = resolve_budget.stop_reason() {
+                return Err(stop_error(reason, false, 0, 0));
+            }
+            resolve_name_or_id(&resolve_store, &resolve_name)
+        })
+    })
+    .await
+    .map_err(|e| McpError::internal_error(format!("share resolve task failed: {e}"), None))??;
+    let msg = push_to_cloud_with_budget(store, cloud, &id, initiative, force, budget).await?;
     Ok(text(&msg))
 }
 
@@ -1183,5 +1464,320 @@ mod cloud_read_tests {
             Some("node-a")
         );
         task.abort();
+    }
+}
+
+#[cfg(test)]
+mod cloud_share_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::{Json, Router, routing::post};
+    use kaeru_core::{
+        EdgeType, EpisodeKind, SharePolicy, Significance, Store, Visibility, get_visibility,
+        link_remote_to, link_with_weight, set_initiative_clouds, set_share_policy, set_visibility,
+        unlink, write_episode,
+    };
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{push_to_cloud, share};
+    use crate::cloud_client::CloudClient;
+
+    fn seed_hub_with_40_edges(store: &Store) -> (String, Vec<String>) {
+        set_share_policy(store, "team-alpha", SharePolicy::Team).unwrap();
+        store.scoped(Some("team-alpha"), |s| {
+            let hub = write_episode(
+                s,
+                EpisodeKind::Decision,
+                Significance::High,
+                "hub-node",
+                "Clean hub body",
+            )
+            .unwrap();
+            let mut nbrs = Vec::new();
+            for i in 0..40 {
+                let n = write_episode(
+                    s,
+                    EpisodeKind::Observation,
+                    Significance::Low,
+                    &format!("nbr-{i:02}"),
+                    "Clean neighbour body",
+                )
+                .unwrap();
+                if i < 25 {
+                    set_visibility(s, &n, Visibility::Shared).unwrap();
+                }
+                if i < 20 {
+                    link_with_weight(s, &hub, &n, EdgeType::RefersTo, 0.75).unwrap();
+                } else {
+                    link_with_weight(s, &n, &hub, EdgeType::Verifies, 0.5).unwrap();
+                }
+                nbrs.push(n);
+            }
+            // Self-loop must be pushed once.
+            link_with_weight(s, &hub, &hub, EdgeType::DerivedFrom, 1.0).unwrap();
+            // Retracted edge must not be pushed.
+            link_with_weight(s, &hub, &nbrs[0], EdgeType::Causal, 0.9).unwrap();
+            unlink(s, &hub, &nbrs[0], EdgeType::Causal).unwrap();
+            // Soft link must not be pushed as a local edge.
+            link_remote_to(
+                s,
+                &hub,
+                &"remote-id".into(),
+                EdgeType::RefersTo,
+                Some("mock"),
+            )
+            .unwrap();
+            (hub, nbrs)
+        })
+    }
+
+    #[tokio::test]
+    async fn share_preserves_exact_edge_set_and_respects_permission_gates() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (hub, _nbrs) = seed_hub_with_40_edges(&store);
+        let posted_nodes = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let posted_edges = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let pn = posted_nodes.clone();
+        let pe = posted_edges.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/nodes",
+                post(move |Json(body): Json<Value>| {
+                    pn.lock().unwrap().push(body);
+                    async { Json(json!({"ok": true})) }
+                }),
+            )
+            .route(
+                "/api/v1/edges",
+                post(move |Json(body): Json<Value>| {
+                    pe.lock().unwrap().push(body);
+                    async { Json(json!({"ok": true})) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cloud = CloudClient::new("mock".into(), format!("http://{addr}"), String::new());
+
+        let msg = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("+26 edge(s)"), "{msg}");
+        assert!(msg.contains("15 held back"), "{msg}");
+        assert_eq!(posted_nodes.lock().unwrap().len(), 1);
+        assert_eq!(posted_edges.lock().unwrap().len(), 26);
+        assert_eq!(get_visibility(&store, &hub).unwrap(), Visibility::Shared);
+
+        // Permission gates: private initiative, restricted cloud, and secret guard.
+        let secret_id = store.scoped(Some("team-alpha"), |s| {
+            write_episode(
+                s,
+                EpisodeKind::Observation,
+                Significance::Low,
+                "secret-note",
+                &format!("token sk-{}", "a".repeat(40)),
+            )
+            .unwrap()
+        });
+        let priv_id = store.scoped(Some("priv-init"), |s| {
+            write_episode(
+                s,
+                EpisodeKind::Observation,
+                Significance::Low,
+                "priv-note",
+                "private content",
+            )
+            .unwrap()
+        });
+        let before = posted_nodes.lock().unwrap().len();
+        let priv_msg = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &priv_id,
+            "priv-init",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+        assert!(priv_msg.contains("not shared"), "{priv_msg}");
+        let secret_msg = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &secret_id,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+        assert!(secret_msg.contains("pre-share guard"), "{secret_msg}");
+        set_initiative_clouds(&store, "team-alpha", &["other-cloud".into()]).unwrap();
+        let denied_msg = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+        assert!(denied_msg.contains("not `mock`"), "{denied_msg}");
+        assert_eq!(
+            posted_nodes.lock().unwrap().len(),
+            before,
+            "refused gates must never contact the cloud"
+        );
+        assert_eq!(get_visibility(&store, &priv_id).unwrap(), Visibility::Local);
+        assert_eq!(
+            get_visibility(&store, &secret_id).unwrap(),
+            Visibility::Local
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_share_stops_new_posts_preserves_consistency_and_recovers() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (hub, _nbrs) = seed_hub_with_40_edges(&store);
+        let node_posts = Arc::new(AtomicUsize::new(0));
+        let edge_posts = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let edge_reached = Arc::new(Notify::new());
+
+        let np = node_posts.clone();
+        let ep = edge_posts.clone();
+        let c_srv = cancel.clone();
+        let notify = edge_reached.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/nodes",
+                post(move || {
+                    np.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"ok": true})) }
+                }),
+            )
+            .route(
+                "/api/v1/edges",
+                post(move || {
+                    let count = ep.fetch_add(1, Ordering::SeqCst) + 1;
+                    let c = c_srv.clone();
+                    let n = notify.clone();
+                    async move {
+                        if count == 2 {
+                            c.cancel();
+                            n.notify_one();
+                        }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Json(json!({"ok": true}))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cloud = CloudClient::new("mock".into(), format!("http://{addr}"), String::new());
+
+        // Pre-cancelled share makes zero cloud calls and keeps node Local.
+        let pre = CancellationToken::new();
+        pre.cancel();
+        let err = share(
+            store.clone(),
+            Some(&cloud),
+            "hub-node",
+            "team-alpha",
+            false,
+            pre,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.data.unwrap()["node_shared"], false);
+        assert_eq!(node_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(get_visibility(&store, &hub).unwrap(), Visibility::Local);
+
+        // Cancel mid-edges: node was already accepted so visibility becomes Shared,
+        // no further edge POSTs start after cancellation.
+        let err = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            cancel,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap_err();
+        let data = err.data.unwrap();
+        assert_eq!(data["reason"], "cancelled");
+        assert_eq!(data["node_shared"], true);
+        assert_eq!(get_visibility(&store, &hub).unwrap(), Visibility::Shared);
+        let count_after_cancel = edge_posts.load(Ordering::SeqCst);
+        assert!(
+            count_after_cancel <= 2,
+            "expected <= 2 edge posts before cancel, got {count_after_cancel}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            edge_posts.load(Ordering::SeqCst),
+            count_after_cancel,
+            "no edge requests may be issued after cancellation"
+        );
+
+        // Server-side timeout bounds a slow share even without client cancel.
+        let before_timeout = edge_posts.load(Ordering::SeqCst);
+        let err = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.data.unwrap()["reason"], "timeout");
+        let after_timeout = edge_posts.load(Ordering::SeqCst);
+        assert!(
+            after_timeout - before_timeout <= 3,
+            "timeout must bound edge posts: delta={}",
+            after_timeout - before_timeout
+        );
+
+        // Subsequent normal share recovers cleanly with all 26 edges.
+        let before_recovery = edge_posts.load(Ordering::SeqCst);
+        let ok = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+        assert!(ok.contains("+26 edge(s)"), "{ok}");
+        assert_eq!(edge_posts.load(Ordering::SeqCst) - before_recovery, 26);
+        server.abort();
     }
 }

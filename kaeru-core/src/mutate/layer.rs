@@ -74,7 +74,7 @@ pub fn get_layer(store: &Store, node_id: &NodeId) -> Result<Layer> {
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("id".to_string(), DataValue::Str(node_id.clone().into()));
     let script = r#"
-        ?[layer] := *node{id, layer @ 'NOW'}, id = $id
+        ?[layer] := id = $id, *node{id, layer @ 'NOW'}
     "#;
     let rows = store
         .db_ref()

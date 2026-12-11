@@ -221,7 +221,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let hygiene_enabled =
         hygiene_enabled_from(std::env::var("KAERU_MCP_HYGIENE_ENABLE").ok().as_deref());
 
-    let server = KaeruServer::new(store, clouds, cancel.child_token(), hygiene_enabled);
+    let share_timeout = (mcp_config.share_timeout_secs > 0)
+        .then(|| Duration::from_secs(mcp_config.share_timeout_secs));
+    let server = KaeruServer::new(store, clouds, cancel.child_token(), hygiene_enabled)
+        .with_share_timeout(share_timeout);
     server.hygiene_scheduler().spawn_sweeper();
 
     // Shared HTTP memory API (`/v1/<operation>`) — OFF

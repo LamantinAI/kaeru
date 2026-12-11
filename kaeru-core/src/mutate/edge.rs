@@ -93,8 +93,8 @@ pub fn set_edge_weight(
 
         let read = r#"
             ?[validity, properties, dst_store] :=
-                *edge{src, dst, edge_type, validity, properties, dst_store @ 'NOW'},
-                src = $src, dst = $dst, edge_type = $et
+                src = $src, dst = $dst, edge_type = $et,
+                *edge{src, dst, edge_type, validity, properties, dst_store @ 'NOW'}
         "#;
         let rows = store
             .db_ref()

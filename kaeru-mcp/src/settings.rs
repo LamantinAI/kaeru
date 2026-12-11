@@ -162,6 +162,13 @@ pub struct KaeruMcpConfig {
     /// or authorization headers. Env: `KAERU_MCP_DIAGNOSTICS_INTERVAL_SECS`.
     #[serde(default)]
     pub diagnostics_interval_secs: u64,
+
+    /// Server-side wall-clock budget for a single `share` operation (node +
+    /// edges), in seconds. Defaults to 60; zero disables the overall deadline
+    /// (individual HTTP requests remain bounded by `CLOUD_REQUEST_TIMEOUT`).
+    /// Env: `KAERU_MCP_SHARE_TIMEOUT_SECS`.
+    #[serde(default = "default_share_timeout_secs")]
+    pub share_timeout_secs: u64,
 }
 
 impl KaeruMcpConfig {
@@ -234,6 +241,10 @@ fn default_keep_alive_secs() -> u64 {
     300
 }
 
+fn default_share_timeout_secs() -> u64 {
+    kaeru_core::config::cloud::CLOUD_SHARE_TIMEOUT.as_secs()
+}
+
 fn default_listen_port() -> u16 {
     9876
 }
@@ -281,9 +292,14 @@ mod tests {
     fn session_expiry_defaults_to_five_minutes_and_zero_disables_it() {
         let defaults: KaeruMcpConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(defaults.keep_alive_secs, 300);
-        let disabled: KaeruMcpConfig =
-            serde_json::from_value(serde_json::json!({"keep_alive_secs":0})).unwrap();
+        assert_eq!(defaults.share_timeout_secs, 60);
+        let disabled: KaeruMcpConfig = serde_json::from_value(serde_json::json!({
+            "keep_alive_secs": 0,
+            "share_timeout_secs": 0
+        }))
+        .unwrap();
         assert_eq!(disabled.keep_alive_secs, 0);
+        assert_eq!(disabled.share_timeout_secs, 0);
     }
 
     /// A clouds TOML file is parsed into the `clouds` map and `default`,

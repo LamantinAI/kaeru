@@ -59,7 +59,7 @@ pub use reminder::{set_reminder, stamp_reminder_seen};
 pub use review::{mark_resolved, mark_under_review, resolve_review};
 pub use sharing::{
     get_share_policy, get_visibility, initiative_clouds, permits_cloud, set_initiative_clouds,
-    set_share_policy, set_visibility,
+    set_share_policy, set_visibility, visibilities_of, visibilities_of_cancellable,
 };
 pub use slot::{SlotOutcome, occupy_slot, release_slot, slot_holder, slots_in};
 pub use supersedes::supersedes;
@@ -112,7 +112,7 @@ pub(crate) fn node_version_seconds(store: &Store, id: &NodeId) -> Result<u64> {
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("id".to_string(), DataValue::Str(id.clone().into()));
     let rows = store.db_ref().run_script(
-        "?[validity] := *node{id, validity}, id = $id",
+        "?[validity] := id = $id, *node{id, validity}",
         params,
         ScriptMutability::Immutable,
     )?;
@@ -131,8 +131,8 @@ pub(crate) fn edge_version_seconds(
     params.insert("dst".to_string(), DataValue::Str(dst.clone().into()));
     params.insert("et".to_string(), DataValue::Str(edge_type.into()));
     let rows = store.db_ref().run_script(
-        "?[validity] := *edge{src, dst, edge_type, validity}, src = $src, dst = $dst, \
-         edge_type = $et",
+        "?[validity] := src = $src, dst = $dst, edge_type = $et, \
+         *edge{src, dst, edge_type, validity}",
         params,
         ScriptMutability::Immutable,
     )?;
@@ -414,7 +414,8 @@ pub(crate) fn read_node_now(store: &Store, id: &NodeId) -> Result<Option<NodeNow
     params.insert("id".to_string(), DataValue::Str(id.clone().into()));
     let script = r#"
         ?[type, tier, name, body, tags, visibility, layer] :=
-            *node{id, type, tier, name, body, tags, visibility, layer @ 'NOW'}, id = $id
+            id = $id,
+            *node{id, type, tier, name, body, tags, visibility, layer @ 'NOW'}
     "#;
     let rows = store
         .db_ref()
@@ -522,7 +523,8 @@ pub(crate) fn reassert_node_now(store: &Store, id: &NodeId, row: ReassertRow<'_>
     let script = format!(
         r#"
         ?[id, validity, {cols}] :=
-            *node{{id, initiatives, properties @ 'NOW'}}, id = $id,
+            id = $id,
+            *node{{id, initiatives, properties @ 'NOW'}},
             validity = [{secs}.0, true],
             type = '{ty}', tier = '{tier}',
             name = $name, body = $body,
@@ -578,7 +580,8 @@ pub(crate) fn rewrite_node_column_in_place(
     let now_script = format!(
         r#"
         ?[validity, {cols}] :=
-            *node{{id, validity, {cols} @ 'NOW'}}, id = $id
+            id = $id,
+            *node{{id, validity, {cols} @ 'NOW'}}
         "#
     );
     let mut current = store.db_ref().run_script(
@@ -591,7 +594,8 @@ pub(crate) fn rewrite_node_column_in_place(
         let hist_script = format!(
             r#"
             ?[validity, {cols}] :=
-                *node{{id, validity, {cols}}}, id = $id
+                id = $id,
+                *node{{id, validity, {cols}}}
             :order -validity
             :limit 1
             "#
@@ -693,8 +697,8 @@ pub(crate) fn read_connected_edges(
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("nid".to_string(), DataValue::Str(node_id.clone().into()));
     let script = r#"
-        ?[src, dst, edge_type] := *edge{src, dst, edge_type @ 'NOW'}, src = $nid
-        ?[src, dst, edge_type] := *edge{src, dst, edge_type @ 'NOW'}, dst = $nid
+        ?[src, dst, edge_type] := src = $nid, *edge{src, dst, edge_type @ 'NOW'}
+        ?[src, dst, edge_type] := dst = $nid, *edge{src, dst, edge_type @ 'NOW'}
     "#;
     let rows = store
         .db_ref()

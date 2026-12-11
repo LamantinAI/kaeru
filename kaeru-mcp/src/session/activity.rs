@@ -91,6 +91,7 @@ impl SessionSlot {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .closing = true;
+        self.cancel.cancel();
     }
 
     fn expire(&self, now: Instant, timeout: Duration) -> bool {
@@ -104,6 +105,8 @@ impl SessionSlot {
             return false;
         }
         state.closing = true;
+        drop(state);
+        self.cancel.cancel();
         true
     }
 }
@@ -180,6 +183,7 @@ mod tests {
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             registry: Weak::new(),
             lifecycle: Mutex::default(),
+            cancel: CancellationToken::new(),
         });
         slot.initialized();
         slot.lifecycle.lock().unwrap().last_activity = Instant::now() - Duration::from_secs(10);

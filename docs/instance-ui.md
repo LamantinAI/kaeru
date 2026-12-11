@@ -142,6 +142,12 @@ records are unaffected by MCP expiry.
 body behavior instead of inheriting the updated SDK's 4 MiB default. Set a
 positive byte count to opt into a transport body limit.
 
+`KAERU_MCP_SHARE_TIMEOUT_SECS` defaults to `60`: a single `share` call (node
+upload plus eligible incident edges) stops starting new cloud requests once the
+deadline elapses or the caller disconnects / closes the session. Set `0` to
+disable the overall deadline (individual HTTP requests remain bounded by
+`CLOUD_REQUEST_TIMEOUT`).
+
 HTTP memory handlers require a lease issued by the managed session, not merely
 a supplied SID. Per-request inline lifecycle metadata cannot switch them to an
 unmanaged stateless call; ordinary progress/custom metadata remains supported.

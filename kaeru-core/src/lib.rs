@@ -54,7 +54,8 @@ pub use mutate::{
     resolve_review, run_experiment, set_edge_weight, set_initiative_clouds, set_layer,
     set_reminder, set_share_policy, set_status, set_visibility, slot_holder, slots_in,
     stamp_reminder_seen, supersedes, synthesise, unlink, update_hypothesis_status, upsert_edge,
-    upsert_node, write_episode, write_episode_with_layer, write_task, write_task_with_layer,
+    upsert_node, visibilities_of, visibilities_of_cancellable, write_episode,
+    write_episode_with_layer, write_task, write_task_with_layer,
 };
 pub use naming::derive_auto_name;
 pub use recall::cloud_import::{

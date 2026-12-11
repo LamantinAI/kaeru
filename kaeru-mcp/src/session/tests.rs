@@ -59,9 +59,21 @@ impl ServerHandler for Handler {
         // Mirror KaeruServer's partial context move; the remaining extensions
         // must live through the future, not merely through HTTP headers.
         let cancellation = context.ct;
+        let transport_cancel = context
+            .extensions
+            .get::<RequestCancellation>()
+            .map(|c| c.0.clone());
         if request.name == "hold" {
             self.started.notify_one();
-            cancellation.cancelled().await;
+            match transport_cancel {
+                Some(tc) => {
+                    tokio::select! {
+                        () = cancellation.cancelled() => {}
+                        () = tc.cancelled() => {}
+                    }
+                }
+                None => cancellation.cancelled().await,
+            }
             self.cancelled.notify_one();
             self.release.notified().await;
             self.finished.notify_one();
@@ -573,6 +585,7 @@ async fn cancelling_close_does_not_release_capacity_before_worker_finishes() {
         _permit: permits.clone().try_acquire_owned().unwrap(),
         registry: Arc::downgrade(&registry),
         lifecycle: Mutex::default(),
+        cancel: CancellationToken::new(),
     });
     registry
         .lock()
@@ -743,6 +756,84 @@ async fn ordinary_and_nested_metadata_stays_compatible_in_a_managed_session() {
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
     assert!(text.contains("\"result\""), "{text}");
+    f.delete(&id).await;
+    f.until(|| f.manager.slots_in_use() == 0).await;
+}
+
+#[tokio::test]
+async fn delete_session_cancels_in_flight_handler_without_drain_delay() {
+    let f = Fixture::new(1, false).await;
+    let id = session(f.initialize(1, false).await).await;
+    let r = f
+        .rpc(
+            &id,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+    assert!(r.status().is_success());
+    let client = f.client.clone();
+    let url = f.url.clone();
+    let sid = id.clone();
+    let call = tokio::spawn(async move {
+        let _ = client
+            .post(url)
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-session-id", sid)
+            .header("mcp-protocol-version", MCP_PROTOCOL_VERSION.to_string())
+            .json(&json!({"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"hold","arguments":{}}}))
+            .send()
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), f.handler.started.notified())
+        .await
+        .unwrap();
+    f.delete(&id).await;
+    // Must cancel immediately on DELETE /mcp rather than waiting for rmcp's 5s drain.
+    tokio::time::timeout(Duration::from_millis(800), f.handler.cancelled.notified())
+        .await
+        .expect("DELETE /mcp must cancel in-flight handler promptly");
+    assert_eq!(
+        f.manager.slots_in_use(),
+        1,
+        "slot stays held until cancelled handler finishes"
+    );
+    f.handler.release.notify_one();
+    f.until(|| f.manager.slots_in_use() == 0).await;
+    let _ = call.await;
+}
+
+#[tokio::test]
+async fn dropped_http_post_stream_cancels_in_flight_handler() {
+    use tokio::io::AsyncWriteExt;
+
+    let f = Fixture::new(1, false).await;
+    let id = session(f.initialize(1, false).await).await;
+    let r = f
+        .rpc(
+            &id,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+    assert!(r.status().is_success());
+    let addr = f.url.trim_start_matches("http://").trim_end_matches("/mcp");
+    let body = json!({"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"hold","arguments":{}}}).to_string();
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {MCP_PROTOCOL_VERSION}\r\nMcp-Session-Id: {id}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(req.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), f.handler.started.notified())
+        .await
+        .unwrap();
+    drop(socket);
+    tokio::time::timeout(Duration::from_secs(2), f.handler.cancelled.notified())
+        .await
+        .expect("dropped POST /mcp stream must cancel in-flight handler");
+    f.handler.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), f.handler.finished.notified())
+        .await
+        .unwrap();
     f.delete(&id).await;
     f.until(|| f.manager.slots_in_use() == 0).await;
 }
