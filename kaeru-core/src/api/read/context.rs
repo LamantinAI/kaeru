@@ -43,6 +43,14 @@ pub(in crate::api) fn scope_nodes(
         .iter()
         .filter_map(|r| r.first().and_then(DataValue::get_str).map(str::to_string))
         .collect::<Vec<_>>();
+    hydrate_scope_ids(store, &ids, options)
+}
+
+pub(super) fn hydrate_scope_ids(
+    store: &Store,
+    ids: &[String],
+    options: &ApiOptions,
+) -> ApiResult<Vec<NodeData>> {
     let mut nodes = vec![];
     for batch in ids.chunks(API_READ_BATCH_SIZE) {
         checkpoint()?;

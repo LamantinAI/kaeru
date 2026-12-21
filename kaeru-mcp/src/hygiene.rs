@@ -17,32 +17,77 @@
 //!   per batch, and the pause between batches happens here — with a real
 //!   sleep, because `std::sync::Mutex` is not fair and a tight
 //!   release→acquire loop can keep barging past a waiting client thread.
-//! * **Never twice at once.** An in-flight set of initiative names guards
-//!   against a double start. It is deliberately in memory rather than in the
-//!   store: a persisted "running" flag would survive a crash as `true`
-//!   forever, and hygiene would never run again — a worse failure than the one
-//!   it fixes, and one that would need its own staleness timeout to undo.
-//!   One daemon owns the vault, so a fresh process starts with an empty set by
-//!   construction.
+//! * **Coalesced.** Each initiative has one in-memory reservation covering
+//!   queueing, checking, running and the rest of the one-second batch window.
+//!   The first check can run immediately. A trigger during or after that check
+//!   can request one trailing check. A shared permit serializes database work
+//!   across initiatives.
 //! * **Interruptible.** The cancellation token is checked between batches, so
 //!   a shutdown stops the sweep cleanly instead of tearing a batch in half.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use kaeru_core::hygiene::{self, HygieneReport};
 use kaeru_core::{EpisodeKind, Significance, Store};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+type PendingChecks = Mutex<HashMap<String, bool>>;
+
+fn lock_pending(checks: &PendingChecks) -> MutexGuard<'_, HashMap<String, bool>> {
+    checks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct Reservation {
+    checks: Arc<PendingChecks>,
+    initiative: String,
+    active: bool,
+}
+
+impl Reservation {
+    fn begin_check(&self) {
+        // Work already queued will see all writes that triggered it.
+        *lock_pending(&self.checks)
+            .get_mut(&self.initiative)
+            .expect("check owns the reservation") = false;
+    }
+
+    fn keep_for_trailing_check(&mut self) -> bool {
+        let mut checks = lock_pending(&self.checks);
+        if checks.get(&self.initiative) == Some(&true) {
+            return true;
+        }
+
+        // Release atomically with observing that no trigger is pending.
+        checks.remove(&self.initiative);
+        self.active = false;
+        false
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.active {
+            lock_pending(&self.checks).remove(&self.initiative);
+        }
+    }
+}
 
 /// Schedules hygiene passes for a store shared by every MCP session.
 #[derive(Clone)]
 pub struct HygieneScheduler {
     store: Arc<Store>,
-    /// Initiatives with a pass in flight. In memory on purpose — see the
-    /// module docs.
-    in_flight: Arc<Mutex<HashSet<String>>>,
+    /// Reserved initiatives, with a bit for triggers since the last check began.
+    pending_checks: Arc<PendingChecks>,
+    background_slot: Arc<Semaphore>,
     cancel: CancellationToken,
     /// On by default; set `KAERU_MCP_HYGIENE_ENABLE=0` to disable, which makes
     /// every trigger a no-op. It was opt-in until 0.7.3, on the reasoning that
@@ -50,8 +95,7 @@ pub struct HygieneScheduler {
     /// fixes that depend on a pass ever running, and hygiene is the one part
     /// of the product that demonstrably works without being called.
     enabled: bool,
-    /// Passes actually started since the daemon came up. Surfaced by the
-    /// `hygiene` tool, and the assertion target for the double-start test.
+    /// Passes actually started since the daemon came up.
     passes_started: Arc<AtomicUsize>,
 }
 
@@ -59,7 +103,8 @@ impl HygieneScheduler {
     pub fn new(store: Arc<Store>, cancel: CancellationToken, enabled: bool) -> Self {
         Self {
             store,
-            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            pending_checks: Arc::new(Mutex::new(HashMap::new())),
+            background_slot: Arc::new(Semaphore::new(1)),
             cancel,
             enabled,
             passes_started: Arc::new(AtomicUsize::new(0)),
@@ -70,66 +115,107 @@ impl HygieneScheduler {
     /// (`hygiene::due`) and the pass itself both happen on the blocking pool,
     /// so the caller — a tool handler — is never held up.
     ///
-    /// Safe to call on every read and every write: `due` is a couple of
-    /// indexed counts, and a pass already in flight makes this a no-op.
+    /// Repeated calls share the reserved check or request one trailing check.
     pub fn consider(&self, initiative: Option<&str>) {
         if !self.enabled || self.cancel.is_cancelled() {
             return;
         }
-        let Some(initiative) = initiative.map(str::to_string) else {
-            // Cross-initiative calls have no scope to sweep; the sweep timer
-            // covers those initiatives on its own schedule.
+        let Some(initiative) = initiative else {
+            // The sweep timer covers initiatives missed by unscoped calls.
             return;
         };
 
-        let store = Arc::clone(&self.store);
-        let in_flight = Arc::clone(&self.in_flight);
-        let cancel = self.cancel.clone();
-        let passes_started = Arc::clone(&self.passes_started);
-        tokio::task::spawn_blocking(move || {
-            match hygiene::due(&store, &initiative) {
-                Ok(Some(_)) => {}
-                Ok(None) => return,
-                Err(e) => {
-                    tracing::debug!(initiative = %initiative, error = %e, "hygiene: due-check failed");
+        {
+            let mut checks = lock_pending(&self.pending_checks);
+            if let Some(pending) = checks.get_mut(initiative) {
+                *pending = true;
+                return;
+            }
+            checks.insert(initiative.to_owned(), false);
+        }
+
+        let reservation = Reservation {
+            checks: Arc::clone(&self.pending_checks),
+            initiative: initiative.to_owned(),
+            active: true,
+        };
+        let scheduler = self.clone();
+        tokio::spawn(scheduler.run_reserved(reservation));
+    }
+
+    async fn run_reserved(self, mut reservation: Reservation) {
+        loop {
+            let permit = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                permit = Arc::clone(&self.background_slot).acquire_owned() => {
+                    let Ok(permit) = permit else { return };
+                    permit
+                }
+            };
+
+            let scheduler = self.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                // Both guards stay with the blocking job even if its async
+                // task is dropped while the database work is in progress.
+                let _permit = permit;
+                reservation.begin_check();
+                let next_check = Instant::now() + CHECK_INTERVAL;
+                scheduler.check_and_run(&reservation.initiative);
+                (reservation, next_check)
+            })
+            .await;
+
+            let (completed, next_check) = match result {
+                Ok(completed) => completed,
+                Err(error) => {
+                    tracing::warn!(%error, "hygiene background job failed");
                     return;
                 }
+            };
+            reservation = completed;
+
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                _ = sleep_until(next_check) => {}
             }
-
-            // Claim the initiative, or bail if another pass owns it.
-            {
-                let mut guard = in_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !guard.insert(initiative.clone()) {
-                    return;
-                }
+            if !reservation.keep_for_trailing_check() {
+                return;
             }
-            passes_started.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
-            let outcome = run_and_record(&store, &initiative, &cancel, false);
-
-            in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&initiative);
-
-            match outcome {
-                Ok(Some(report)) => tracing::info!(
-                    initiative = %initiative,
-                    archived = report.archived,
-                    demoted = report.demoted,
-                    promoted = report.promoted,
-                    skipped = report.skipped,
-                    stopped_early = report.stopped_early,
-                    "hygiene pass finished"
-                ),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(initiative = %initiative, error = %e, "hygiene pass failed")
-                }
+    fn check_and_run(&self, initiative: &str) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        match hygiene::due(&self.store, initiative) {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                tracing::debug!(%initiative, error = %e, "hygiene: due-check failed");
+                return;
             }
-        });
+        }
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        self.passes_started.fetch_add(1, Ordering::Relaxed);
+
+        match run_and_record(&self.store, initiative, &self.cancel, false) {
+            Ok(Some(report)) => tracing::info!(
+                %initiative,
+                archived = report.archived,
+                demoted = report.demoted,
+                promoted = report.promoted,
+                skipped = report.skipped,
+                stopped_early = report.stopped_early,
+                "hygiene pass finished"
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%initiative, error = %e, "hygiene pass failed"),
+        }
     }
 
     /// Starts the periodic sweep. Without it the "N days since the last pass"
@@ -199,7 +285,7 @@ fn run_and_record(
         }
         // Yield the (unfair) store guard to whoever is waiting for it.
         std::thread::sleep(Duration::from_millis(pause_ms));
-        true
+        !cancel.is_cancelled()
     };
     let report = if force {
         hygiene::force_pass(store, initiative, pause)?
@@ -288,9 +374,8 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// Several triggers arriving at once must produce ONE pass. The in-flight
-    /// set is the only thing standing between "every write nudges the
-    /// scheduler" and a pile-up of concurrent sweeps over the same graph.
+    /// A burst shares the leading check and can request at most one recheck.
+    /// Once the first pass resets the trigger, a recheck should find no work.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_triggers_start_a_single_pass() {
         let store = eager_store();
@@ -307,14 +392,78 @@ mod tests {
         assert_eq!(
             scheduler.passes_started(),
             1,
-            "eight simultaneous triggers must start exactly one pass: the \
-             in-flight set claims the initiative, and the pass that wins \
-             resets the trigger for the rest"
+            "the leading pass should start without waiting for the batch window"
         );
-        assert!(
-            pass_records(&store) <= 1,
-            "at most one pass record was written"
+        wait_until(|| lock_pending(&scheduler.pending_checks).is_empty()).await;
+        assert_eq!(scheduler.passes_started(), 1);
+        assert!(pass_records(&store) <= 1);
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("scheduler did not reach the expected state");
+    }
+
+    #[tokio::test]
+    async fn writes_in_the_batch_window_get_a_trailing_pass() {
+        let store = eager_store();
+        seed(&store, "proj", 6);
+        let scheduler = HygieneScheduler::new(Arc::clone(&store), CancellationToken::new(), true);
+
+        scheduler.consider(Some("proj"));
+        wait_until(|| {
+            scheduler.passes_started() == 1 && scheduler.background_slot.available_permits() == 1
+        })
+        .await;
+
+        assert_eq!(
+            lock_pending(&scheduler.pending_checks).get("proj"),
+            Some(&false)
         );
+        seed(&store, "proj", 6);
+        for _ in 0..8 {
+            scheduler.consider(Some("proj"));
+        }
+        assert_eq!(
+            lock_pending(&scheduler.pending_checks).get("proj"),
+            Some(&true)
+        );
+        assert_eq!(scheduler.passes_started(), 1);
+
+        wait_until(|| lock_pending(&scheduler.pending_checks).is_empty()).await;
+        assert_eq!(scheduler.passes_started(), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_initiatives_share_the_slot_and_release_reservations_on_cancel() {
+        let store = eager_store();
+        seed(&store, "proj", 6);
+        seed(&store, "other", 6);
+        let cancel = CancellationToken::new();
+        let scheduler = HygieneScheduler::new(store, cancel.clone(), true);
+        let permit = scheduler
+            .background_slot
+            .acquire()
+            .await
+            .expect("slot open");
+
+        scheduler.consider(Some("proj"));
+        scheduler.clone().consider(Some("other"));
+        scheduler.consider(Some("proj"));
+        assert_eq!(lock_pending(&scheduler.pending_checks).len(), 2);
+        tokio::task::yield_now().await;
+        assert_eq!(scheduler.passes_started(), 0);
+
+        cancel.cancel();
+        wait_until(|| lock_pending(&scheduler.pending_checks).is_empty()).await;
+        drop(permit);
+        assert_eq!(scheduler.background_slot.available_permits(), 1);
+        assert_eq!(scheduler.passes_started(), 0);
     }
 
     /// The disable switch is absolute: no pass, no record, whatever happens.

@@ -1,9 +1,13 @@
 //! Bounded retrieval with currentness and stored reasoning on the ordinary path.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use cozo::DataValue;
 use serde_json::Value;
 
+use super::context::hydrate_scope_ids;
+use super::node::status_from_tags;
+use super::session::query;
 use super::{node, scope_nodes};
 use crate::Store;
 use crate::api::access::check_scope;
@@ -23,7 +27,8 @@ pub(in crate::api) fn search(
     for scope in &scopes {
         check_scope(scope, options)?;
     }
-    let query = args.text("text").map(|text| {
+    let filters = args.value("filters");
+    let lexical_query = args.text("text").map(|text| {
         let prefix = args.value("prefix").as_bool().unwrap_or(false);
         let tokens: Vec<_> = text
             .split(|c: char| !c.is_alphanumeric())
@@ -42,7 +47,7 @@ pub(in crate::api) fn search(
             " OR "
         })
     });
-    if query.as_ref().is_some_and(String::is_empty) {
+    if lexical_query.as_ref().is_some_and(String::is_empty) {
         return Err(Issue::new(
             "INVALID_ARGUMENT",
             "text must contain a lexical term",
@@ -55,7 +60,7 @@ pub(in crate::api) fn search(
     for scope in &scopes {
         checkpoint()?;
         store.use_initiative(scope);
-        let nodes = if let Some(query) = &query {
+        let nodes = if let Some(query) = &lexical_query {
             let candidates =
                 literal_ids(store, query, API_SEARCH_CANDIDATE_LIMIT).map_err(issue_from_error)?;
             truncated |= candidates.candidates_truncated;
@@ -65,16 +70,21 @@ pub(in crate::api) fn search(
                 .into_iter()
                 .filter_map(|n| node(store, &n, options, false).ok())
                 .collect()
+        } else if filters.get("types").is_some_and(Value::is_array)
+            || filters.get("statuses").is_some_and(Value::is_array)
+        {
+            let ids = filtered_scope_ids(store, scope, filters)?;
+            hydrate_scope_ids(store, &ids, options)?
         } else {
             scope_nodes(store, scope, options)?
         };
         for n in nodes {
-            if !matches_filters(&n, args.value("filters")) || !seen.insert(n.id.clone()) {
+            if !matches_filters(&n, filters) || !seen.insert(n.id.clone()) {
                 continue;
             }
-            // A stale lexical match carries its accessible current successor too.
+            // A stale match carries its accessible current successor too.
             if n.currentness == "superseded"
-                && args.value("filters").get("current").and_then(Value::as_str) != Some("all")
+                && filters.get("current").and_then(Value::as_str) != Some("all")
             {
                 for successor in &n.successors {
                     if seen.insert(successor.clone())
@@ -115,6 +125,41 @@ pub(in crate::api) fn search(
     Ok(response)
 }
 
+fn filtered_scope_ids(store: &Store, scope: &str, filters: &Value) -> ApiResult<Vec<String>> {
+    // Match the live version used by hydration. Keep tag order so legacy rows
+    // with multiple status tags use the same first status as NodeData.
+    let rows = query(
+        store,
+        "?[id,type,tags] := initiative=$scope,*node_initiative{initiative,node_id:id},*node{id,type,tags @ 'NOW'}",
+        BTreeMap::from([("scope".into(), DataValue::Str(scope.into()))]),
+    )?;
+    Ok(rows
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let id = row[0].get_str()?;
+            let node_type = row[1].get_str().unwrap_or_default();
+            if !matches_value(filters, "types", node_type) {
+                return None;
+            }
+            let status = match &row[2] {
+                DataValue::List(tags) => {
+                    status_from_tags(tags.iter().filter_map(DataValue::get_str))
+                }
+                _ => None,
+            };
+            matches_value(filters, "statuses", status.unwrap_or_default()).then(|| id.to_string())
+        })
+        .collect())
+}
+
+fn matches_value(filters: &Value, key: &str, value: &str) -> bool {
+    filters
+        .get(key)
+        .and_then(Value::as_array)
+        .is_none_or(|values| values.iter().any(|v| v.as_str() == Some(value)))
+}
+
 pub(in crate::api) fn matches_filters(n: &NodeData, filters: &Value) -> bool {
     for (key, value) in [
         ("types", n.node_type.as_str()),
@@ -122,9 +167,7 @@ pub(in crate::api) fn matches_filters(n: &NodeData, filters: &Value) -> bool {
         ("layers", n.layer.as_str()),
         ("statuses", n.status.as_deref().unwrap_or("")),
     ] {
-        if let Some(a) = filters.get(key).and_then(Value::as_array)
-            && !a.iter().any(|v| v.as_str() == Some(value))
-        {
+        if !matches_value(filters, key, value) {
             return false;
         }
     }
@@ -137,3 +180,6 @@ pub(in crate::api) fn matches_filters(n: &NodeData, filters: &Value) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

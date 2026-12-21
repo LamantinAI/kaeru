@@ -52,10 +52,7 @@ pub(in crate::api) fn node(
             }
         })
         .collect();
-    let status = n
-        .tags
-        .iter()
-        .find_map(|t| t.strip_prefix("status:").map(str::to_string));
+    let status = status_from_tags(n.tags.iter().map(String::as_str)).map(str::to_string);
     let currentness = if !successors.is_empty() {
         "superseded"
     } else if status.as_deref() == Some("refuted") {
@@ -117,6 +114,10 @@ pub(in crate::api) fn node(
         metadata_is_current: true,
         body_range,
     })
+}
+
+pub(super) fn status_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    tags.into_iter().find_map(|tag| tag.strip_prefix("status:"))
 }
 
 pub(in crate::api) fn created_at(store: &Store, id: &str) -> ApiResult<Option<String>> {
