@@ -1,3 +1,4 @@
+use axum::serve::ListenerExt;
 use kaeru_tokenizer_service::{
     api::{self, ApiState},
     cache::Cache,
@@ -51,7 +52,11 @@ async fn run() -> Result<()> {
         },
         settings.max_body_bytes,
     );
-    let listener = TcpListener::bind(settings.listen).await?;
+    let listener = TcpListener::bind(settings.listen).await?.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::warn!(%error, "Failed to set TCP_NODELAY on accepted connection");
+        }
+    });
     tracing::info!("Tokenizer listener started");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown())

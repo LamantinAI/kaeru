@@ -33,6 +33,7 @@ The executable supports HTTP/2 prior knowledge on its internal cleartext hop;
 the client and any proxy must be configured to use HTTP/2. Reuse one client
 instead of constructing a connection for each check. The network test verifies
 HTTP/2 and a single reused connection, not just an HTTP/2 configuration flag.
+Accepted sockets enable `TCP_NODELAY` to avoid buffering small HTTP responses.
 
 ## Compose
 
@@ -117,7 +118,8 @@ cargo run --release --locked -p kaeru-tokenizer-service --example latency -- \
 The probe checks allow/deny results, a batch of 16 resources, new facts-cache
 keys, token creation/replay/revocation and rights updates. Reads run sequentially
 and with bounded concurrency; writes run sequentially. Warm scenarios discard
-50 requests first. New-key scenarios publish an unchanged projection revision
+50 requests at the measured concurrency first, warming the active connection
+pool and prepared statements rather than only one sequential connection. New-key scenarios publish an unchanged projection revision
 outside timing, then check each initiative once, with the database already warm.
 `--samples` must not exceed the number of initiatives.
 

@@ -143,45 +143,41 @@ pub(super) async fn reads(
     concurrency: usize,
 ) -> Result<Vec<Point>> {
     let total = args.projects * args.per_project;
+    let mut phases = Vec::new();
     if scenario != "authorize_distinct" {
-        for n in 0..args.warmup {
-            let point = api
-                .read(
-                    read_request(secret, scenario, n, total),
-                    scenario != "authorize_deny",
-                    n,
-                    scenario,
-                    1,
-                )
-                .await;
-            if !point.correct {
-                return Err("warmup did not produce the expected decision".into());
-            }
-        }
+        phases.push((args.warmup, false));
     }
-    let mut tasks = JoinSet::new();
-    let mut next = 0;
+    phases.push((args.samples, true));
     let mut points = Vec::with_capacity(args.samples);
-    while next < args.samples || !tasks.is_empty() {
-        while next < args.samples && tasks.len() < concurrency {
-            let api = api.clone();
-            let request = read_request(secret, scenario, next, total);
-            let scenario = scenario.to_string();
-            let index = next;
-            next += 1;
-            tasks.spawn(async move {
-                api.read(
-                    request,
-                    scenario != "authorize_deny",
-                    index,
-                    &scenario,
-                    concurrency,
-                )
-                .await
-            });
-        }
-        if let Some(point) = tasks.join_next().await {
-            points.push(point?);
+    for (count, measured) in phases {
+        let mut tasks = JoinSet::new();
+        let mut next = 0;
+        while next < count || !tasks.is_empty() {
+            while next < count && tasks.len() < concurrency {
+                let api = api.clone();
+                let request = read_request(secret, scenario, next, total);
+                let scenario = scenario.to_string();
+                let index = next;
+                next += 1;
+                tasks.spawn(async move {
+                    api.read(
+                        request,
+                        scenario != "authorize_deny",
+                        index,
+                        &scenario,
+                        concurrency,
+                    )
+                    .await
+                });
+            }
+            if let Some(point) = tasks.join_next().await {
+                let point = point?;
+                if measured {
+                    points.push(point);
+                } else if !point.correct {
+                    return Err("warmup did not produce the expected decision".into());
+                }
+            }
         }
     }
     Ok(points)
