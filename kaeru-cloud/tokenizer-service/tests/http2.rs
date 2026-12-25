@@ -39,8 +39,7 @@ async fn real_http2_cbor_reuses_connections_and_never_replays_a_secret() {
     let count = connections.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let listener = listener.tap_io(move |socket| {
-        socket.set_nodelay(true).unwrap();
+    let listener = listener.tap_io(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
     });
     let (stop, stopped) = oneshot::channel();
