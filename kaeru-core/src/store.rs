@@ -233,7 +233,8 @@ impl Store {
         self.db.atomic(|| f(self))
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    /// An epoch that changes after each committed mutation of the store.
+    pub fn generation(&self) -> u64 {
         self.db.generation()
     }
 

@@ -19,8 +19,8 @@ use kaeru_core::api::{EdgeChange, EdgeMirror};
 use kaeru_core::guard::scan_public;
 use kaeru_core::{
     CloudEdge, EdgeImportResult, EdgeType, Error, GuardHit, Layer, NodeFull, NodeType, Store, Tier,
-    Visibility, cloud_links as core_cloud_links, edges_of, get_share_policy, initiative_clouds,
-    link_remote_to, local_nodes_for_review, permits_cloud, read_node_full,
+    Visibility, cloud_links as core_cloud_links, edges_of, get_share_policy, get_visibility,
+    initiative_clouds, link_remote_to, local_nodes_for_review, permits_cloud, read_node_full,
     restore_cloud_edges_cancellable, set_visibility, visibilities_of, visibilities_of_cancellable,
 };
 use rmcp::ErrorData as McpError;
@@ -129,6 +129,7 @@ enum PostNodeEdges {
     Ready {
         eligible: Vec<(String, String, String, f64)>,
         held_back: usize,
+        generation: u64,
     },
 }
 
@@ -272,12 +273,15 @@ async fn push_to_cloud_with_budget(
         PrepareShare::Ready { full, body } => (full, body),
     };
 
+    if let Some(reason) = budget.stop_reason() {
+        return Err(stop_error(reason, false, 0, 0));
+    }
     let (code, resp) = tokio::select! {
         biased;
-        reason = budget.wait_stop() => return Err(stop_error(reason, false, 0, 0)),
         outcome = cloud.post_node(&body) => {
             outcome.map_err(|e| McpError::internal_error(format!("cloud POST failed: {e}"), None))?
         }
+        reason = budget.wait_stop() => return Err(stop_error(reason, false, 0, 0)),
     };
 
     if !(200..300).contains(&code) {
@@ -296,6 +300,7 @@ async fn push_to_cloud_with_budget(
             return Ok(PostNodeEdges::Stopped(reason));
         }
 
+        let generation = edge_store.generation();
         let edges = edges_of(&edge_store, &node_id).map_err(to_mcp)?;
         if let Some(reason) = edge_budget.stop_reason() {
             return Ok(PostNodeEdges::Stopped(reason));
@@ -337,17 +342,19 @@ async fn push_to_cloud_with_budget(
         Ok(PostNodeEdges::Ready {
             eligible,
             held_back,
+            generation,
         })
     })
     .await
     .map_err(|e| McpError::internal_error(format!("share edge lookup task failed: {e}"), None))??;
 
-    let (eligible, held_back) = match post_node {
+    let (eligible, mut held_back, generation) = match post_node {
         PostNodeEdges::Stopped(reason) => return Err(stop_error(reason, true, 0, 0)),
         PostNodeEdges::Ready {
             eligible,
             held_back,
-        } => (eligible, held_back),
+            generation,
+        } => (eligible, held_back, generation),
     };
 
     // Push edges to/from already-shared neighbours so the cloud keeps the
@@ -358,6 +365,25 @@ async fn push_to_cloud_with_budget(
     for (idx, (src, dst, edge_type, weight)) in eligible.iter().enumerate() {
         if let Some(reason) = budget.stop_reason() {
             return Err(stop_error(reason, true, edges_pushed, eligible.len() - idx));
+        }
+        // The visibility batch is valid until a write commits. Revalidate
+        // endpoints after an intervening write before sending another edge.
+        if store.generation() != generation {
+            let store = store.clone();
+            let endpoints = [src.clone(), dst.clone()];
+            let shared = spawn_blocking(move || {
+                endpoints
+                    .iter()
+                    .all(|id| get_visibility(&store, id).is_ok_and(|v| v == Visibility::Shared))
+            })
+            .await
+            .map_err(|e| {
+                McpError::internal_error(format!("share visibility check failed: {e}"), None)
+            })?;
+            if !shared {
+                held_back += 1;
+                continue;
+            }
         }
         let ebody = json!({ "src": src, "dst": dst, "edge_type": edge_type, "weight": weight });
         let (ecode, eresp) = tokio::select! {

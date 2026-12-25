@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::api::ApiState;
 use crate::api::principal::Principal;
-use crate::canonical::{call_with_cancellation, options};
+use crate::canonical::{call_with_cancellation_and_timeout, options};
 use kaeru_core::config::api::API_OPERATION_PREFIX;
 use kaeru_core::models::ApiOptions;
 use tokio_util::sync::CancellationToken;
@@ -27,8 +27,16 @@ pub async fn invoke(
     };
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let outcome =
-        call_with_cancellation(state.store, &state.clouds, name, arguments, options, cancel).await;
+    let outcome = call_with_cancellation_and_timeout(
+        state.store,
+        &state.clouds,
+        name,
+        arguments,
+        options,
+        cancel,
+        state.share_timeout,
+    )
+    .await;
     let (status, mut value) = match outcome {
         Ok(outcome) => {
             let value = outcome
@@ -153,6 +161,7 @@ mod tests {
                     ..ApiConfig::default()
                 },
                 clouds.clone(),
+                None,
             )
             .layer(axum::Extension(crate::api::principal::Principal::Local));
             let response = app
@@ -205,6 +214,7 @@ mod tests {
                 ..ApiConfig::default()
             },
             clouds,
+            None,
         )
         .layer(axum::Extension(crate::api::principal::Principal::Local))
         .oneshot(

@@ -11,6 +11,7 @@ use kaeru_core::api::{
     authorize_arguments, edge_mirror, execute_with_control, finish_remote, normalize_arguments,
     output_schema_for, tool_definitions, validate,
 };
+#[cfg(test)]
 use kaeru_core::config::cloud::CLOUD_SHARE_TIMEOUT;
 use kaeru_core::{Store, Visibility, get_visibility};
 use rmcp::ErrorData as McpError;
@@ -93,6 +94,7 @@ pub(crate) async fn call_with_options(
     call_with_cancellation(store, clouds, name, args, opts, CancellationToken::new()).await
 }
 
+#[cfg(test)]
 pub(crate) async fn call_with_cancellation(
     store: Arc<Store>,
     clouds: &CloudRegistry,
@@ -129,20 +131,24 @@ pub(crate) async fn call_with_cancellation_and_timeout(
     if let Err(issue) = authorize_arguments(name, &args, &opts) {
         return Ok(render(Response::rejected(name, issue)));
     }
-    if CLOUD_TOOLS.contains(&name) {
-        if opts.allowed_initiatives.is_some()
-            && !(opts.include_local
-                && opts
-                    .allowed_initiatives
-                    .as_ref()
-                    .is_some_and(|s| s.iter().any(|s| s == "*"))
-                && opts.denied_initiatives.is_empty())
-        {
-            return Ok(render(Response::rejected(
-                name,
-                Issue::new("NOT_FOUND", "cloud operation requires full operator scope"),
-            )));
-        }
+    let share_on_capture =
+        args.pointer("/sharing/visibility").and_then(Value::as_str) == Some("shared");
+    let cloud_tool = CLOUD_TOOLS.contains(&name);
+    if (cloud_tool || share_on_capture)
+        && opts.allowed_initiatives.is_some()
+        && !(opts.include_local
+            && opts
+                .allowed_initiatives
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|s| s == "*"))
+            && opts.denied_initiatives.is_empty())
+    {
+        return Ok(render(Response::rejected(
+            name,
+            Issue::new("NOT_FOUND", "cloud operation requires full operator scope"),
+        )));
+    }
+    if cloud_tool {
         return cloud_call(&store, clouds, name, args, cancel, share_timeout).await;
     }
     let worker_opts = opts.clone();
@@ -157,7 +163,7 @@ pub(crate) async fn call_with_cancellation_and_timeout(
     .await
     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     if !matches!(response.state, State::Rejected) && !response.replayed {
-        if args.pointer("/sharing/visibility").and_then(Value::as_str) == Some("shared") {
+        if share_on_capture {
             let id = match &response.data {
                 ResponseData::Mutation(d) => d.primary.as_ref().map(|e| e.id.clone()),
                 _ => None,
@@ -192,11 +198,13 @@ pub(crate) async fn call_with_cancellation_and_timeout(
                 .unwrap_or(false);
                 if let ResponseData::Mutation(data) = &mut response.data {
                     data.failed_steps.retain(|s| s.step != "share");
-                    if !shared {
-                        let message = match outcome {
-                            Ok(msg) => msg,
-                            Err(msg) => msg,
-                        };
+                    let failure = match outcome {
+                        Err(message) => Some(message),
+                        Ok(message) if !shared => Some(message),
+                        Ok(_) => None,
+                    };
+                    if let Some(message) = failure {
+                        response.state = State::Partial;
                         data.failed_steps.push(FailedStep {
                             step: "share".into(),
                             code: "REMOTE_FAILED".into(),

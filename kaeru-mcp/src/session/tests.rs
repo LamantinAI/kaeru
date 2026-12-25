@@ -782,6 +782,9 @@ async fn delete_session_cancels_in_flight_handler_without_drain_delay() {
             .header("mcp-protocol-version", MCP_PROTOCOL_VERSION.to_string())
             .json(&json!({"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"hold","arguments":{}}}))
             .send()
+            .await
+            .unwrap()
+            .text()
             .await;
     });
     tokio::time::timeout(Duration::from_secs(3), f.handler.started.notified())

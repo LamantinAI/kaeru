@@ -319,6 +319,7 @@ async fn jwt_api_preserves_scope_visibility_and_static_mcp_auth() {
         store.clone(),
         fixture.auth.api.clone(),
         crate::cloud_client::CloudRegistry::default(),
+        None,
     )
     .layer(middleware::from_fn_with_state(
         fixture.auth.clone(),
@@ -661,6 +662,7 @@ async fn disabled_mode_ignores_old_credentials_but_preserves_memory_permissions(
         store,
         fixture.auth.api.clone(),
         crate::cloud_client::CloudRegistry::default(),
+        None,
     )
     .layer(middleware::from_fn_with_state(
         fixture.auth.clone(),
