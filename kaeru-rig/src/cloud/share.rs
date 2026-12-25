@@ -6,8 +6,8 @@
 //! `shared` always means "is in the cloud".
 
 use kaeru_core::{
-    Error, Visibility, edges_of, get_share_policy, get_visibility, guard, initiative_clouds,
-    permits_cloud, read_node_full, set_visibility,
+    Error, Visibility, edges_of, get_share_policy, guard, initiative_clouds, permits_cloud,
+    read_node_full, set_visibility, visibilities_of,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -168,10 +168,24 @@ pub(crate) async fn share_node(
     let edge_bodies = mem
         .blocking(move |s| {
             let edges = edges_of(s, &fid2)?;
+            let others: Vec<String> = edges
+                .iter()
+                .map(|(src, dst, _, _)| {
+                    if *src == fid2 {
+                        dst.clone()
+                    } else {
+                        src.clone()
+                    }
+                })
+                .filter(|other| other != &fid2)
+                .collect();
+            let visibilities = visibilities_of(s, &others)?;
             let mut out: Vec<Value> = Vec::new();
             for (src, dst, edge_type, weight) in &edges {
                 let other = if *src == fid2 { dst } else { src };
-                if get_visibility(s, other)? == Visibility::Shared {
+                let shared =
+                    other == &fid2 || visibilities.get(other).copied() == Some(Visibility::Shared);
+                if shared {
                     out.push(json!({
                         "src": src, "dst": dst, "edge_type": edge_type, "weight": weight
                     }));

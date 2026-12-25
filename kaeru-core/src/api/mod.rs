@@ -647,8 +647,9 @@ pub(super) fn put_properties(store: &Store, id: &str, value: Value) -> ApiResult
     ]);
     store.db_ref().run_script(
         "?[id, validity, type, tier, name, body, tags, initiatives, properties, visibility, layer] := \
+         id = $id, \
          *node{id, validity, type, tier, name, body, tags, initiatives, visibility, layer @ 'NOW'}, \
-         id = $id, properties = $properties \
+         properties = $properties \
          :put node {id, validity => type, tier, name, body, tags, initiatives, properties, visibility, layer}",
         params,ScriptMutability::Mutable).map_err(Error::from).map_err(issue_from_error)?;
     write_audit(

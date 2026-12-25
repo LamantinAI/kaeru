@@ -40,28 +40,28 @@ pub fn between(store: &Store, a: &NodeId, b: &NodeId) -> Result<Vec<EdgeRow>> {
         Some(init) => {
             params.insert("init".to_string(), DataValue::Str(init.into()));
             r#"
-                forward[edge_type] := *edge{src, dst, edge_type @ 'NOW'},
-                                       src = $a, dst = $b,
-                                       *node_initiative{initiative, node_id: src},
+                forward[edge_type] := src = $a, dst = $b,
+                                       *edge{src, dst, edge_type @ 'NOW'},
                                        initiative = $init,
-                                       *node_initiative{initiative: i2, node_id: dst},
-                                       i2 = $init
-                reverse[edge_type] := *edge{src, dst, edge_type @ 'NOW'},
-                                       src = $b, dst = $a,
                                        *node_initiative{initiative, node_id: src},
+                                       i2 = $init,
+                                       *node_initiative{initiative: i2, node_id: dst}
+                reverse[edge_type] := src = $b, dst = $a,
+                                       *edge{src, dst, edge_type @ 'NOW'},
                                        initiative = $init,
-                                       *node_initiative{initiative: i2, node_id: dst},
-                                       i2 = $init
+                                       *node_initiative{initiative, node_id: src},
+                                       i2 = $init,
+                                       *node_initiative{initiative: i2, node_id: dst}
                 ?[edge_type, a_to_b] := forward[edge_type], a_to_b = true
                 ?[edge_type, a_to_b] := reverse[edge_type], a_to_b = false
             "#
         }
         None => {
             r#"
-                forward[edge_type] := *edge{src, dst, edge_type @ 'NOW'},
-                                       src = $a, dst = $b
-                reverse[edge_type] := *edge{src, dst, edge_type @ 'NOW'},
-                                       src = $b, dst = $a
+                forward[edge_type] := src = $a, dst = $b,
+                                       *edge{src, dst, edge_type @ 'NOW'}
+                reverse[edge_type] := src = $b, dst = $a,
+                                       *edge{src, dst, edge_type @ 'NOW'}
                 ?[edge_type, a_to_b] := forward[edge_type], a_to_b = true
                 ?[edge_type, a_to_b] := reverse[edge_type], a_to_b = false
             "#
@@ -93,13 +93,20 @@ pub fn edges_of(store: &Store, node_id: &NodeId) -> Result<Vec<(NodeId, NodeId, 
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("nid".to_string(), DataValue::Str(node_id.clone().into()));
 
+    // Keep validity intact and project only covering key columns from the
+    // temporal index lookups, then join back to exact-version edge rows.
+    // A non-covering temporal index join-back panics in Cozo's mem backend.
     let script = r#"
+        incident[src, dst, edge_type, validity] :=
+            src = $nid,
+            *edge{src, dst, edge_type, validity @ 'NOW'}
+        incident[src, dst, edge_type, validity] :=
+            dst = $nid,
+            *edge{src, dst, edge_type, validity @ 'NOW'}
         ?[src, dst, edge_type, weight] :=
-            *edge{src, dst, edge_type, weight, dst_store @ 'NOW'},
-            src = $nid, dst_store = 'local'
-        ?[src, dst, edge_type, weight] :=
-            *edge{src, dst, edge_type, weight, dst_store @ 'NOW'},
-            dst = $nid, dst_store = 'local'
+            incident[src, dst, edge_type, validity],
+            *edge{src, dst, edge_type, validity, weight, dst_store},
+            dst_store = 'local'
     "#;
     let rows = store
         .db_ref()
@@ -135,8 +142,13 @@ pub fn cloud_links(
     // Any non-local dst_store is a soft link; the exact cloud is parsed from
     // the value below (`cloud` → default, `cloud:<name>` → named).
     let script = r#"
-        ?[edge_type, dst_store, dst] := *edge{src, dst, edge_type, dst_store @ 'NOW'},
-                                        src = $nid, dst_store != 'local'
+        incident[src, dst, edge_type, validity] :=
+            src = $nid,
+            *edge{src, dst, edge_type, validity @ 'NOW'}
+        ?[edge_type, dst_store, dst] :=
+            incident[src, dst, edge_type, validity],
+            *edge{src, dst, edge_type, validity, dst_store},
+            dst_store != 'local'
     "#;
     let rows = store
         .db_ref()

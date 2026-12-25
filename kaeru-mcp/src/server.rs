@@ -2,8 +2,11 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kaeru_core::Store;
+use kaeru_core::config::cloud::CLOUD_SHARE_TIMEOUT;
+use kaeru_core::models::{FailedStep, Issue, Response, ResponseData, State};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ContentBlock, Implementation, InitializeRequestParams,
     InitializeResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
@@ -13,6 +16,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::canonical;
@@ -24,7 +28,39 @@ use crate::settings::{
     MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_SERVER_TITLE, MCP_SERVER_WEBSITE_URL,
 };
 use crate::update::UpdateNotice;
-use kaeru_core::models::{FailedStep, Issue, Response, ResponseData, State};
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Links rmcp's request token (`context.ct`) with the session/stream disconnect
+/// token so client disconnects, `DELETE /mcp`, and `notifications/cancelled`
+/// all trigger the same cooperative cancellation path without leaking tasks.
+fn link_cancellation(
+    primary: CancellationToken,
+    secondary: Option<CancellationToken>,
+) -> (CancellationToken, Option<AbortOnDrop>) {
+    let Some(secondary) = secondary else {
+        return (primary, None);
+    };
+    let combined = primary.child_token();
+    if secondary.is_cancelled() {
+        combined.cancel();
+        return (combined, None);
+    }
+    let target = combined.clone();
+    let handle = tokio::spawn(async move {
+        tokio::select! {
+            () = secondary.cancelled() => target.cancel(),
+            () = target.cancelled() => {}
+        }
+    });
+    (combined, Some(AbortOnDrop(handle)))
+}
 
 #[derive(Clone)]
 pub struct KaeruServer {
@@ -34,6 +70,7 @@ pub struct KaeruServer {
     update_notice: UpdateNotice,
     exports: ExportResources,
     require_http_session: bool,
+    share_timeout: Option<Duration>,
 }
 
 impl KaeruServer {
@@ -56,6 +93,7 @@ impl KaeruServer {
             update_notice: UpdateNotice::default(),
             exports: ExportResources::default(),
             require_http_session: false,
+            share_timeout: Some(CLOUD_SHARE_TIMEOUT),
         }
     }
     pub fn store(&self) -> Arc<Store> {
@@ -73,6 +111,11 @@ impl KaeruServer {
 
     pub fn stateful_http(mut self) -> Self {
         self.require_http_session = true;
+        self
+    }
+
+    pub fn with_share_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.share_timeout = timeout;
         self
     }
 
@@ -122,18 +165,25 @@ impl ServerHandler for KaeruServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let _session = self.session_lease(&context.extensions)?;
+        let session = self.session_lease(&context.extensions)?;
+        let transport_cancel = context
+            .extensions
+            .get::<session::RequestCancellation>()
+            .map(|c| c.0.clone())
+            .or_else(|| session.as_ref().map(|slot| slot.cancellation_token()));
+        let (cancel, _cancel_guard) = link_cancellation(context.ct, transport_cancel);
         let args = Value::Object(request.arguments.unwrap_or_default());
         let options = canonical::options();
         let root = options.artifact_root.clone();
         let is_export = request.name.as_ref() == "export";
-        let mut result = canonical::call_with_cancellation(
+        let mut result = canonical::call_with_cancellation_and_timeout(
             self.store.clone(),
             &self.clouds,
             request.name.as_ref(),
             args.clone(),
             options,
-            context.ct,
+            cancel,
+            self.share_timeout,
         )
         .await;
         if is_export

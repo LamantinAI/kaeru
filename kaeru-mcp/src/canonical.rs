@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::env::var_os;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kaeru_core::api::{
     ApiOptions, ExecutionControl, FailedStep, Issue, Response, ResponseData, State,
     authorize_arguments, edge_mirror, execute_with_control, finish_remote, normalize_arguments,
     output_schema_for, tool_definitions, validate,
 };
+#[cfg(test)]
+use kaeru_core::config::cloud::CLOUD_SHARE_TIMEOUT;
 use kaeru_core::{Store, Visibility, get_visibility};
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
@@ -91,13 +94,35 @@ pub(crate) async fn call_with_options(
     call_with_cancellation(store, clouds, name, args, opts, CancellationToken::new()).await
 }
 
+#[cfg(test)]
 pub(crate) async fn call_with_cancellation(
+    store: Arc<Store>,
+    clouds: &CloudRegistry,
+    name: &str,
+    args: Value,
+    opts: ApiOptions,
+    cancel: CancellationToken,
+) -> Result<CallToolResult, McpError> {
+    call_with_cancellation_and_timeout(
+        store,
+        clouds,
+        name,
+        args,
+        opts,
+        cancel,
+        Some(CLOUD_SHARE_TIMEOUT),
+    )
+    .await
+}
+
+pub(crate) async fn call_with_cancellation_and_timeout(
     store: Arc<Store>,
     clouds: &CloudRegistry,
     name: &str,
     mut args: Value,
     opts: ApiOptions,
     cancel: CancellationToken,
+    share_timeout: Option<Duration>,
 ) -> Result<CallToolResult, McpError> {
     normalize_arguments(name, &mut args);
     if let Err(issue) = validate(name, &args) {
@@ -106,21 +131,25 @@ pub(crate) async fn call_with_cancellation(
     if let Err(issue) = authorize_arguments(name, &args, &opts) {
         return Ok(render(Response::rejected(name, issue)));
     }
-    if CLOUD_TOOLS.contains(&name) {
-        if opts.allowed_initiatives.is_some()
-            && !(opts.include_local
-                && opts
-                    .allowed_initiatives
-                    .as_ref()
-                    .is_some_and(|s| s.iter().any(|s| s == "*"))
-                && opts.denied_initiatives.is_empty())
-        {
-            return Ok(render(Response::rejected(
-                name,
-                Issue::new("NOT_FOUND", "cloud operation requires full operator scope"),
-            )));
-        }
-        return cloud_call(&store, clouds, name, args, cancel).await;
+    let share_on_capture =
+        args.pointer("/sharing/visibility").and_then(Value::as_str) == Some("shared");
+    let cloud_tool = CLOUD_TOOLS.contains(&name);
+    if (cloud_tool || share_on_capture)
+        && opts.allowed_initiatives.is_some()
+        && !(opts.include_local
+            && opts
+                .allowed_initiatives
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|s| s == "*"))
+            && opts.denied_initiatives.is_empty())
+    {
+        return Ok(render(Response::rejected(
+            name,
+            Issue::new("NOT_FOUND", "cloud operation requires full operator scope"),
+        )));
+    }
+    if cloud_tool {
+        return cloud_call(&store, clouds, name, args, cancel, share_timeout).await;
     }
     let worker_opts = opts.clone();
     let worker_store = store.clone();
@@ -134,7 +163,7 @@ pub(crate) async fn call_with_cancellation(
     .await
     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     if !matches!(response.state, State::Rejected) && !response.replayed {
-        if args.pointer("/sharing/visibility").and_then(Value::as_str) == Some("shared") {
+        if share_on_capture {
             let id = match &response.data {
                 ResponseData::Mutation(d) => d.primary.as_ref().map(|e| e.id.clone()),
                 _ => None,
@@ -147,19 +176,35 @@ pub(crate) async fn call_with_cancellation(
                     .unwrap_or("")
                     .trim();
                 let outcome = match clouds.resolve(cloud_name) {
-                    Ok(cloud) => push_to_cloud(&store, cloud, &id, scope, false)
-                        .await
-                        .map_err(|e| e.to_string()),
+                    Ok(cloud) => push_to_cloud(
+                        store.clone(),
+                        cloud,
+                        &id,
+                        scope,
+                        false,
+                        cancel.clone(),
+                        share_timeout,
+                    )
+                    .await
+                    .map_err(|e| e.to_string()),
                     Err(e) => Err(e),
                 };
-                let shared = get_visibility(&store, &id).is_ok_and(|v| v == Visibility::Shared);
+                let vis_store = store.clone();
+                let vis_id = id;
+                let shared = spawn_blocking(move || {
+                    get_visibility(&vis_store, &vis_id).is_ok_and(|v| v == Visibility::Shared)
+                })
+                .await
+                .unwrap_or(false);
                 if let ResponseData::Mutation(data) = &mut response.data {
                     data.failed_steps.retain(|s| s.step != "share");
-                    if !shared {
-                        let message = match outcome {
-                            Ok(msg) => msg,
-                            Err(msg) => msg,
-                        };
+                    let failure = match outcome {
+                        Err(message) => Some(message),
+                        Ok(message) if !shared => Some(message),
+                        Ok(_) => None,
+                    };
+                    if let Some(message) = failure {
+                        response.state = State::Partial;
                         data.failed_steps.push(FailedStep {
                             step: "share".into(),
                             code: "REMOTE_FAILED".into(),
@@ -172,11 +217,12 @@ pub(crate) async fn call_with_cancellation(
         }
         if let Some(edge) = edge_mirror(&response)
             && let Err(message) = propagate_edge(
-                &store,
+                store.clone(),
                 clouds,
                 args["cloud"].as_str(),
                 &edge,
                 args["initiative"].as_str().unwrap(),
+                cancel.clone(),
             )
             .await
         {
@@ -267,6 +313,7 @@ async fn cloud_call(
     name: &str,
     args: Value,
     cancel: CancellationToken,
+    share_timeout: Option<Duration>,
 ) -> Result<CallToolResult, McpError> {
     fn decode<T: DeserializeOwned>(args: Value) -> Result<T, McpError> {
         from_value(args).map_err(|e| McpError::invalid_params(e.to_string(), None))
@@ -286,11 +333,13 @@ async fn cloud_call(
         "share" => {
             let p: ShareParams = decode(args)?;
             share(
-                store,
+                store.clone(),
                 Some(client(p.cloud.as_deref())?),
                 &p.name,
                 &p.initiative,
                 p.force,
+                cancel,
+                share_timeout,
             )
             .await
         }

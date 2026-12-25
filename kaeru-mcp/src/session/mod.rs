@@ -8,7 +8,9 @@ mod transport;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use rmcp::model::{ClientJsonRpcMessage, GetExtensions, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_server::session::{
@@ -17,10 +19,55 @@ use rmcp::transport::streamable_http_server::session::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::Stream;
-use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 pub use admission::admit;
 use transport::SessionTransport;
+
+/// Per-request cancellation token carried in MCP request extensions.
+/// Cancelled immediately if the HTTP response stream drops before delivering
+/// a JSON-RPC response, or when the owning MCP session begins closing.
+#[derive(Clone)]
+pub(crate) struct RequestCancellation(pub(crate) CancellationToken);
+
+struct CancelOnDropStream<S> {
+    inner: Pin<Box<S>>,
+    _activity: Arc<activity::ActivityLease>,
+    cancel: Option<CancellationToken>,
+}
+
+impl<S: Stream<Item = ServerSseMessage>> Stream for CancelOnDropStream<S> {
+    type Item = ServerSseMessage;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let polled = self.inner.as_mut().poll_next(cx);
+        match &polled {
+            Poll::Ready(None) => {
+                // Natural completion: disarm disconnect cancellation.
+                self.cancel = None;
+            }
+            Poll::Ready(Some(event))
+                if matches!(
+                    event.message.as_deref(),
+                    Some(JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_))
+                ) =>
+            {
+                // Final JSON-RPC reply emitted: handler has finished.
+                self.cancel = None;
+            }
+            _ => {}
+        }
+        polled
+    }
+}
+
+impl<S> Drop for CancelOnDropStream<S> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
 
 pub(crate) fn require_lease(
     extensions: &rmcp::model::Extensions,
@@ -43,9 +90,14 @@ pub(super) struct SessionSlot {
     _permit: OwnedSemaphorePermit,
     registry: Weak<Registry>,
     lifecycle: Mutex<activity::Lifecycle>,
+    cancel: CancellationToken,
 }
 
 impl SessionSlot {
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
     fn unregister(&self) {
         if let Some(registry) = self.registry.upgrade() {
             let mut entries = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -161,6 +213,7 @@ impl SessionManager for BoundedSessionManager {
             _permit: permit,
             registry: Arc::downgrade(&self.registry),
             lifecycle: Mutex::default(),
+            cancel: CancellationToken::new(),
         });
         self.registry
             .lock()
@@ -208,13 +261,22 @@ impl SessionManager for BoundedSessionManager {
         id: &SessionId,
         mut message: ClientJsonRpcMessage,
     ) -> Result<impl Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error> {
+        let slot = self.slot(id)?;
+        let request_cancel = slot.cancel.child_token();
+        if let JsonRpcMessage::Request(request) = &mut message {
+            request
+                .request
+                .extensions_mut()
+                .insert(RequestCancellation(request_cancel.clone()));
+        }
         self.retain_slot(id, &mut message)?;
-        let activity = self.slot(id)?.activity(true)?;
+        let activity = slot.activity(true)?;
         let stream = self.inner.create_stream(id, message).await?;
-        Ok(stream.map(move |event| {
-            let _ = &activity;
-            event
-        }))
+        Ok(CancelOnDropStream {
+            inner: Box::pin(stream),
+            _activity: activity,
+            cancel: Some(request_cancel),
+        })
     }
 
     async fn accept_message(

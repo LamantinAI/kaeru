@@ -4,7 +4,10 @@ The shared memory API authorizes records before returning their contents. Bulk
 reads keep this contract without repeating a full set of database queries for
 each record and each incident endpoint.
 
-- Keyed temporal queries bind their lookup key before reading the relation.
+- Keyed temporal queries bind their lookup key before reading the relation,
+  including node visibility (`get_visibility`, `visibilities_of`), in-place
+  column rewrites (`set_visibility`, `set_layer`), incident edge lookups
+  (`edges_of`, `cloud_links`), and initiative hygiene counters.
   Reverse initiative membership uses `node_initiative:by_node`. Fresh stores
   create it; migration `0013_node_initiative_by_node` repairs existing stores.
 - Response assembly owns a read-only Cozo transaction. All `@ 'NOW'` queries in
@@ -20,9 +23,15 @@ each record and each incident endpoint.
   their ordinary semantics.
 
 Hosts may call `execute_with_control` with an `ExecutionControl` cancellation
-probe; ordinary `execute` remains supported. MCP passes its request token, HTTP
-cancels when its handler is dropped, and Rig cancels when its call future is
-dropped. Cancelled reads return `CANCELLED`, never a successful truncated view.
+probe; ordinary `execute` remains supported. MCP passes its request token
+(linked to `notifications/cancelled`, `DELETE /mcp` session close, and premature
+POST response-stream disconnects), HTTP cancels when its handler is dropped, and
+Rig cancels when its call future is dropped. Cancelled reads return `CANCELLED`,
+never a successful truncated view. Cloud `share` runs its local store checks and
+batched neighbour visibility lookups on `spawn_blocking` with cooperative
+cancellation checkpoints, races each cloud HTTP call against cancellation and a
+bounded server-side deadline (`KAERU_MCP_SHARE_TIMEOUT_SECS`, default `60`,
+`0` disables), and updates local `visibility` only after a `2xx` node upload.
 Checks occur at entry, after acquiring the scope guard, between database
 batches/traversal steps, and before delivery. A running Cozo statement is allowed
 to finish; cancellation neither kills unrelated queries nor interrupts an

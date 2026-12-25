@@ -204,8 +204,8 @@ pub fn state(store: &Store, initiative: &str) -> Result<HygieneState> {
     params.insert("init".to_string(), DataValue::Str(initiative.into()));
     let script = r#"
         ?[last_run_at, nodes_at_last_run] :=
-            *initiative_hygiene{initiative, last_run_at, nodes_at_last_run},
-            initiative = $init
+            initiative = $init,
+            *initiative_hygiene{initiative, last_run_at, nodes_at_last_run}
     "#;
     let rows = store
         .db_ref()
@@ -226,8 +226,9 @@ pub fn node_count(store: &Store, initiative: &str) -> Result<usize> {
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("init".to_string(), DataValue::Str(initiative.into()));
     let script = r#"
-        ?[id] := *node{id, type @ 'NOW'}, type != 'audit_event',
-                 *node_initiative{initiative, node_id: id}, initiative = $init
+        ?[id] := initiative = $init,
+                 *node_initiative{initiative, node_id: id},
+                 *node{id, type @ 'NOW'}, type != 'audit_event'
     "#;
     let rows = store
         .db_ref()
@@ -240,8 +241,9 @@ pub fn core_count(store: &Store, initiative: &str) -> Result<usize> {
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("init".to_string(), DataValue::Str(initiative.into()));
     let script = r#"
-        ?[id] := *node{id, layer, type @ 'NOW'}, layer = 'core', type != 'audit_event',
-                 *node_initiative{initiative, node_id: id}, initiative = $init
+        ?[id] := initiative = $init,
+                 *node_initiative{initiative, node_id: id},
+                 *node{id, layer, type @ 'NOW'}, layer = 'core', type != 'audit_event'
     "#;
     let rows = store
         .db_ref()
@@ -320,9 +322,10 @@ fn scan(store: &Store, initiative: &str) -> Result<Vec<Scanned>> {
     let nodes = store.db_ref().run_script(
         r#"
         ?[id, name, type, layer, validity] :=
+            initiative = $init,
+            *node_initiative{initiative, node_id: id},
             *node{id, name, type, layer, validity @ 'NOW'},
-            type != 'audit_event',
-            *node_initiative{initiative, node_id: id}, initiative = $init
+            type != 'audit_event'
         "#,
         params,
         ScriptMutability::Immutable,

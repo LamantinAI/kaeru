@@ -131,7 +131,7 @@ fn read_properties_now(store: &Store, id: &NodeId) -> Result<Option<JsonValue>> 
     let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
     params.insert("id".to_string(), DataValue::Str(id.clone().into()));
     let rows = store.db_ref().run_script(
-        "?[properties] := *node{id, properties @ 'NOW'}, id = $id",
+        "?[properties] := id = $id, *node{id, properties @ 'NOW'}",
         params,
         ScriptMutability::Immutable,
     )?;

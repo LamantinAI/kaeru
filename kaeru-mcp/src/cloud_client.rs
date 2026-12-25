@@ -106,6 +106,9 @@ impl CloudClient {
             .await
             .map_err(|e| e.to_string())?;
         let code = resp.status().as_u16();
+        if resp.status().is_success() {
+            return Ok((code, String::new()));
+        }
         let text = resp.text().await.map_err(|e| e.to_string())?;
         Ok((code, text))
     }

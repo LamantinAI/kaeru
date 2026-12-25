@@ -3,13 +3,14 @@
 //! the default is the safe one (`local` / `private`), and changing either
 //! is an explicit, audited act — never an automatic agent decision.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use cozo::{DataValue, ScriptMutability};
 
 use super::rewrite_node_column_in_place;
-use crate::errors::Result;
+use crate::config::cloud::CLOUD_ENDPOINT_BATCH_SIZE;
+use crate::errors::{Error, Result};
 use crate::graph::audit::write_audit;
 use crate::graph::{NodeId, SharePolicy, Visibility};
 use crate::store::Store;
@@ -45,12 +46,16 @@ pub fn set_visibility(store: &Store, node_id: &NodeId, visibility: Visibility) -
 
 /// Returns a node's current `visibility`, defaulting to `Local` if unset.
 pub fn get_visibility(store: &Store, node_id: &NodeId) -> Result<Visibility> {
-    let script = format!(
-        r#"
-        ?[visibility] := *node{{id, visibility @ 'NOW'}}, id = '{node_id}'
-        "#
-    );
-    let rows = store.run_read(&script)?;
+    let mut params: BTreeMap<String, DataValue> = BTreeMap::new();
+    params.insert("id".to_string(), DataValue::Str(node_id.clone().into()));
+    // Bind the primary key BEFORE the temporal relation so Cozo uses a prefix
+    // join instead of scanning every node row.
+    let script = r#"
+        ?[visibility] := id = $id, *node{id, visibility @ 'NOW'}
+    "#;
+    let rows = store
+        .db_ref()
+        .run_script(script, params, ScriptMutability::Immutable)?;
     let vis_str = rows
         .rows
         .first()
@@ -58,6 +63,67 @@ pub fn get_visibility(store: &Store, node_id: &NodeId) -> Result<Visibility> {
         .and_then(|v| v.get_str())
         .unwrap_or("local");
     Visibility::from_str(vis_str)
+}
+
+/// Batched version of [`get_visibility`] for a set of node IDs.
+///
+/// Missing or retracted nodes default to [`Visibility::Local`], matching
+/// [`get_visibility`]. Queries run in bounded chunks using keyed prefix joins.
+pub fn visibilities_of(store: &Store, node_ids: &[NodeId]) -> Result<BTreeMap<NodeId, Visibility>> {
+    visibilities_of_cancellable(store, node_ids, || false)
+}
+
+/// Like [`visibilities_of`], checking `cancelled` at entry and between chunks.
+/// A running Cozo statement is allowed to finish before the next check.
+pub fn visibilities_of_cancellable(
+    store: &Store,
+    node_ids: &[NodeId],
+    cancelled: impl Fn() -> bool,
+) -> Result<BTreeMap<NodeId, Visibility>> {
+    if cancelled() {
+        return Err(Error::Invalid("visibility lookup cancelled".into()));
+    }
+    let unique: Vec<&str> = node_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut out: BTreeMap<NodeId, Visibility> = unique
+        .iter()
+        .map(|id| ((*id).to_string(), Visibility::Local))
+        .collect();
+    if unique.is_empty() {
+        return Ok(out);
+    }
+
+    for chunk in unique.chunks(CLOUD_ENDPOINT_BATCH_SIZE) {
+        if cancelled() {
+            return Err(Error::Invalid("visibility lookup cancelled".into()));
+        }
+        let params = BTreeMap::from([(
+            "ids".to_string(),
+            DataValue::List(
+                chunk
+                    .iter()
+                    .map(|id| DataValue::List(vec![DataValue::Str((*id).into())]))
+                    .collect(),
+            ),
+        )]);
+        let rows = store.db_ref().run_script(
+            "candidates[id] <- $ids\n?[id, visibility] := candidates[id], *node{id, visibility @ 'NOW'}",
+            params,
+            ScriptMutability::Immutable,
+        )?;
+        for row in &rows.rows {
+            let Some(id) = row.first().and_then(|v| v.get_str()) else {
+                continue;
+            };
+            let vis_str = row.get(1).and_then(|v| v.get_str()).unwrap_or("local");
+            out.insert(id.to_string(), Visibility::from_str(vis_str)?);
+        }
+    }
+    Ok(out)
 }
 
 /// Sets the sticky `share_policy` for an initiative (Gate 1). Upserts the
@@ -90,7 +156,7 @@ pub fn get_share_policy(store: &Store, initiative: &str) -> Result<SharePolicy> 
     let mut p: BTreeMap<String, DataValue> = BTreeMap::new();
     p.insert("name".to_string(), DataValue::Str(initiative.into()));
     let script = r#"
-        ?[share_policy] := *initiative{name, share_policy}, name = $name
+        ?[share_policy] := name = $name, *initiative{name, share_policy}
     "#;
     let rows = store
         .db_ref()
@@ -265,7 +331,7 @@ pub fn set_initiative_clouds(store: &Store, initiative: &str, clouds: &[String])
     clear.insert("init".to_string(), DataValue::Str(initiative.into()));
     store.db_ref().run_script(
         r#"
-        ?[initiative, cloud] := *initiative_cloud{initiative, cloud}, initiative = $init
+        ?[initiative, cloud] := initiative = $init, *initiative_cloud{initiative, cloud}
         :rm initiative_cloud {initiative, cloud}
         "#,
         clear,
@@ -305,7 +371,7 @@ pub fn initiative_clouds(store: &Store, initiative: &str) -> Result<Vec<String>>
     p.insert("init".to_string(), DataValue::Str(initiative.into()));
     let rows = store.db_ref().run_script(
         r#"
-        ?[cloud] := *initiative_cloud{initiative, cloud}, initiative = $init
+        ?[cloud] := initiative = $init, *initiative_cloud{initiative, cloud}
         :order cloud
         "#,
         p,
