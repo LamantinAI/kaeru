@@ -91,17 +91,16 @@ fn stop_error(
     reason: StopReason,
     node_shared: bool,
     edges_pushed: usize,
-    edges_remaining: usize,
+    edges_remaining: Option<usize>,
 ) -> McpError {
     let why = match reason {
         StopReason::Cancelled => "share cancelled",
         StopReason::TimedOut => "share timed out",
     };
-    let msg = if node_shared {
-        format!(
-            "{why} after sharing node ({edges_pushed} edge(s) pushed, \
-             {edges_remaining} remaining — re-run `share` to finish remaining edges)"
-        )
+    let msg = if let Some(remaining) = edges_remaining {
+        format!("{why} after sharing node ({edges_pushed} edge(s) pushed, {remaining} remaining)")
+    } else if node_shared {
+        format!("{why} after sharing node, before determining which edges to send")
     } else {
         format!("{why} before cloud upload completed")
     };
@@ -175,7 +174,7 @@ async fn push_to_cloud_with_budget(
     budget: ShareBudget,
 ) -> Result<String, McpError> {
     if let Some(reason) = budget.stop_reason() {
-        return Err(stop_error(reason, false, 0, 0));
+        return Err(stop_error(reason, false, 0, None));
     }
 
     let prep_store = store.clone();
@@ -185,7 +184,7 @@ async fn push_to_cloud_with_budget(
     let prep_budget = budget.clone();
     let prepared = spawn_blocking(move || -> Result<PrepareShare, McpError> {
         if let Some(reason) = prep_budget.stop_reason() {
-            return Err(stop_error(reason, false, 0, 0));
+            return Err(stop_error(reason, false, 0, None));
         }
         // Gate 1a — may this initiative leave at all?
         let pol = get_share_policy(&prep_store, &prep_init).map_err(to_mcp)?;
@@ -217,7 +216,7 @@ async fn push_to_cloud_with_budget(
         }
 
         if let Some(reason) = prep_budget.stop_reason() {
-            return Err(stop_error(reason, false, 0, 0));
+            return Err(stop_error(reason, false, 0, None));
         }
 
         let full = read_node_full(&prep_store, &prep_id)
@@ -274,14 +273,14 @@ async fn push_to_cloud_with_budget(
     };
 
     if let Some(reason) = budget.stop_reason() {
-        return Err(stop_error(reason, false, 0, 0));
+        return Err(stop_error(reason, false, 0, None));
     }
     let (code, resp) = tokio::select! {
         biased;
         outcome = cloud.post_node(&body) => {
             outcome.map_err(|e| McpError::internal_error(format!("cloud POST failed: {e}"), None))?
         }
-        reason = budget.wait_stop() => return Err(stop_error(reason, false, 0, 0)),
+        reason = budget.wait_stop() => return Err(stop_error(reason, false, 0, None)),
     };
 
     if !(200..300).contains(&code) {
@@ -349,7 +348,7 @@ async fn push_to_cloud_with_budget(
     .map_err(|e| McpError::internal_error(format!("share edge lookup task failed: {e}"), None))??;
 
     let (eligible, mut held_back, generation) = match post_node {
-        PostNodeEdges::Stopped(reason) => return Err(stop_error(reason, true, 0, 0)),
+        PostNodeEdges::Stopped(reason) => return Err(stop_error(reason, true, 0, None)),
         PostNodeEdges::Ready {
             eligible,
             held_back,
@@ -364,7 +363,12 @@ async fn push_to_cloud_with_budget(
     let mut rejected: Vec<String> = Vec::new();
     for (idx, (src, dst, edge_type, weight)) in eligible.iter().enumerate() {
         if let Some(reason) = budget.stop_reason() {
-            return Err(stop_error(reason, true, edges_pushed, eligible.len() - idx));
+            return Err(stop_error(
+                reason,
+                true,
+                edges_pushed,
+                Some(eligible.len() - idx),
+            ));
         }
         // The visibility batch is valid until a write commits. Revalidate
         // endpoints after an intervening write before sending another edge.
@@ -393,7 +397,7 @@ async fn push_to_cloud_with_budget(
                     reason,
                     true,
                     edges_pushed,
-                    eligible.len() - idx,
+                    Some(eligible.len() - idx),
                 ));
             }
             outcome = cloud.post_edge(&ebody) => {
@@ -577,7 +581,7 @@ pub async fn share(
     let cloud = cloud.ok_or_else(not_configured)?;
     let budget = ShareBudget::new(cancel, timeout);
     if let Some(reason) = budget.stop_reason() {
-        return Err(stop_error(reason, false, 0, 0));
+        return Err(stop_error(reason, false, 0, None));
     }
     let resolve_store = store.clone();
     let resolve_init = initiative.to_string();
@@ -585,11 +589,11 @@ pub async fn share(
     let resolve_budget = budget.clone();
     let id = spawn_blocking(move || -> Result<String, McpError> {
         if let Some(reason) = resolve_budget.stop_reason() {
-            return Err(stop_error(reason, false, 0, 0));
+            return Err(stop_error(reason, false, 0, None));
         }
         with_initiative(&resolve_store, Some(&resolve_init), || {
             if let Some(reason) = resolve_budget.stop_reason() {
-                return Err(stop_error(reason, false, 0, 0));
+                return Err(stop_error(reason, false, 0, None));
             }
             resolve_name_or_id(&resolve_store, &resolve_name)
         })
@@ -1675,6 +1679,111 @@ mod cloud_share_tests {
         assert_eq!(
             get_visibility(&store, &secret_id).unwrap(),
             Visibility::Local
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn share_commits_visibility_without_waiting_for_the_success_body() {
+        use axum::body::{Body, Bytes};
+        use axum::http::StatusCode;
+        use std::convert::Infallible;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (hub, _) = seed_hub_with_40_edges(&store);
+        let app = Router::new()
+            .route(
+                "/api/v1/nodes",
+                post(|| async {
+                    let body =
+                        Body::from_stream(tokio_stream::pending::<Result<Bytes, Infallible>>());
+                    (StatusCode::CREATED, body)
+                }),
+            )
+            .route("/api/v1/edges", post(|| async { StatusCode::NO_CONTENT }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud = CloudClient::new(
+            "mock".into(),
+            format!("http://{}", listener.local_addr().unwrap()),
+            String::new(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = push_to_cloud(
+            store.clone(),
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(result.contains("+26 edge(s)"), "{result}");
+        assert_eq!(get_visibility(&store, &hub).unwrap(), Visibility::Shared);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn share_rechecks_neighbours_when_visibility_changes_during_an_edge_post() {
+        use axum::http::StatusCode;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let (hub, neighbours) = seed_hub_with_40_edges(&store);
+        let posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let received = posts.clone();
+        let remote_store = store.clone();
+        let app = Router::new()
+            .route("/api/v1/nodes", post(|| async { StatusCode::CREATED }))
+            .route(
+                "/api/v1/edges",
+                post(move |Json(edge): Json<Value>| {
+                    let first = {
+                        let mut posts = received.lock().unwrap();
+                        posts.push(edge);
+                        posts.len() == 1
+                    };
+                    let store = remote_store.clone();
+                    let neighbours = neighbours.clone();
+                    async move {
+                        if first {
+                            tokio::task::spawn_blocking(move || {
+                                for n in neighbours.iter().take(25) {
+                                    set_visibility(&store, n, Visibility::Local).unwrap();
+                                }
+                            })
+                            .await
+                            .unwrap();
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud = CloudClient::new(
+            "mock".into(),
+            format!("http://{}", listener.local_addr().unwrap()),
+            String::new(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = push_to_cloud(
+            store,
+            &cloud,
+            &hub,
+            "team-alpha",
+            false,
+            CancellationToken::new(),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        let posts = posts.lock().unwrap();
+        assert!(!posts.is_empty(), "{result}");
+        assert!(
+            posts[1..]
+                .iter()
+                .all(|edge| edge["src"] == hub && edge["dst"] == hub),
+            "{posts:?}"
         );
         server.abort();
     }
