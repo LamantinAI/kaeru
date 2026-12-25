@@ -788,7 +788,7 @@ fn run_pass_inner(
     mut pause: impl FnMut() -> bool,
     force: bool,
 ) -> Result<Option<HygieneReport>> {
-    let Some((trigger, candidates, core_before)) =
+    let Some((trigger, candidates, core_before, nodes_seen)) =
         store.scoped(Some(initiative), |s| -> Result<_> {
             let trigger = match due(s, initiative)? {
                 Some(reason) => reason,
@@ -799,6 +799,7 @@ fn run_pass_inner(
                 trigger,
                 collect(s, initiative)?,
                 core_count(s, initiative)?,
+                node_count(s, initiative)?,
             )))
         })?
     else {
@@ -826,7 +827,8 @@ fn run_pass_inner(
 
     store.scoped(Some(initiative), |s| -> Result<()> {
         report.core_after = core_count(s, initiative)?;
-        let nodes_seen = node_count(s, initiative)?;
+        // Preserve the count from collection so writes between batches can
+        // trigger a later pass.
         // A pass that moved nothing has nothing to announce — and must not
         // clear a cue an earlier pass left that the agent hasn't collected yet.
         let cue = if report.applied() > 0 {
@@ -931,6 +933,33 @@ mod tests {
         cfg.hygiene_core_trigger = 3;
         cfg.hygiene_promote_in_degree = 2;
         Store::open_in_memory_with(cfg).expect("open")
+    }
+
+    #[test]
+    fn writes_between_batches_count_toward_the_next_pass() {
+        let mut cfg = crate::config::KaeruConfig::defaults();
+        cfg.hygiene_writes_trigger = 2;
+        cfg.hygiene_batch_size = 1;
+        let store = Store::open_in_memory_with(cfg).unwrap();
+        for name in ["old-a", "old-b"] {
+            let id = episode_in(&store, "proj", name);
+            backdate(&store, &id, 30);
+        }
+        let mut inserted = false;
+        let report = run_pass(&store, "proj", || {
+            episode_in(&store, "proj", "during-a");
+            episode_in(&store, "proj", "during-b");
+            inserted = true;
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.archived, 2);
+        assert!(inserted);
+        assert_eq!(
+            due(&store, "proj").unwrap().as_deref(),
+            Some("2 writes since the last pass")
+        );
     }
 
     #[test]

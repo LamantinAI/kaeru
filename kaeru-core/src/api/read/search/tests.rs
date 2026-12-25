@@ -96,6 +96,30 @@ fn task_filters_prefetch_only_matching_live_versions() {
 }
 
 #[test]
+fn scoped_metadata_filter_excludes_local_candidates() {
+    let store = Store::open_in_memory().unwrap();
+    record(
+        &store,
+        "hidden",
+        NodeType::Task,
+        &["status:open"],
+        Visibility::Local,
+    );
+    record(
+        &store,
+        "shared",
+        NodeType::Task,
+        &["status:open"],
+        Visibility::Shared,
+    );
+    let filters = json!({"types":["task"],"statuses":["open"]});
+    assert_eq!(
+        super::filtered_scope_ids(&store, "work", &filters, false).unwrap(),
+        ["shared"]
+    );
+}
+
+#[test]
 fn filtered_search_keeps_cross_scope_order_and_authorized_successors() {
     let store = Store::open_in_memory().unwrap();
     let task = |id, visibility| record(&store, id, NodeType::Task, &["status:open"], visibility);

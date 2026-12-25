@@ -120,7 +120,7 @@ impl HygieneScheduler {
         if !self.enabled || self.cancel.is_cancelled() {
             return;
         }
-        let Some(initiative) = initiative else {
+        let Some(initiative) = initiative.map(str::trim).filter(|name| !name.is_empty()) else {
             // The sweep timer covers initiatives missed by unscoped calls.
             return;
         };

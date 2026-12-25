@@ -73,7 +73,7 @@ pub(in crate::api) fn search(
         } else if filters.get("types").is_some_and(Value::is_array)
             || filters.get("statuses").is_some_and(Value::is_array)
         {
-            let ids = filtered_scope_ids(store, scope, filters)?;
+            let ids = filtered_scope_ids(store, scope, filters, options.include_local)?;
             hydrate_scope_ids(store, &ids, options)?
         } else {
             scope_nodes(store, scope, options)?
@@ -125,12 +125,22 @@ pub(in crate::api) fn search(
     Ok(response)
 }
 
-fn filtered_scope_ids(store: &Store, scope: &str, filters: &Value) -> ApiResult<Vec<String>> {
+fn filtered_scope_ids(
+    store: &Store,
+    scope: &str,
+    filters: &Value,
+    include_local: bool,
+) -> ApiResult<Vec<String>> {
     // Match the live version used by hydration. Keep tag order so legacy rows
     // with multiple status tags use the same first status as NodeData.
+    let script = if include_local {
+        "?[id,type,tags] := initiative=$scope,*node_initiative{initiative,node_id:id},*node{id,type,tags @ 'NOW'}"
+    } else {
+        "?[id,type,tags] := initiative=$scope,*node_initiative{initiative,node_id:id},*node{id,type,tags,visibility @ 'NOW'},visibility='shared'"
+    };
     let rows = query(
         store,
-        "?[id,type,tags] := initiative=$scope,*node_initiative{initiative,node_id:id},*node{id,type,tags @ 'NOW'}",
+        script,
         BTreeMap::from([("scope".into(), DataValue::Str(scope.into()))]),
     )?;
     Ok(rows
